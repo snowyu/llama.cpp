@@ -574,6 +574,9 @@ struct llama_hparams {
     // the stored layer that a cache slot repeats, the slot itself when the model does not loop
     int layer_phys(int il) const;
 
+    // one past the highest layer that holds weights, cache slots excluded
+    uint32_t n_layer_offload() const;
+
     // describe a loop over the core [core_start, core_end) and give the extra passes slots of their own
     void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes);
 

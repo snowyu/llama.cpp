@@ -373,6 +373,11 @@ int llama_hparams::layer_phys(int il) const {
     return loop.core_start + (il - loop.n_phys) % (loop.core_end - loop.core_start);
 }
 
+uint32_t llama_hparams::n_layer_offload() const {
+    // the slots of a looped model repeat the weights of the layers they map to
+    return loop.passes > 1 ? loop.n_phys : n_layer_all;
+}
+
 void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes) {
     // the visit map covers the effective layers, nextn layers have no place in a loop
     if (n_layer_nextn) {
