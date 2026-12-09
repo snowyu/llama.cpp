@@ -74,6 +74,15 @@ struct llama_hparams {
     uint32_t n_layer_nextn = 0;
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
+    // a looped model stores its layers once and runs the core [core_start, core_end) once per pass,
+    // each extra pass getting cache slots of its own
+    struct {
+        uint32_t n_phys     = 0; // layers stored in the file
+        uint32_t core_start = 0;
+        uint32_t core_end   = 0; // exclusive, equal to n_phys when the whole model repeats
+        uint32_t passes     = 1;
+    } loop;
+
     // granite-switch: index of the single-head "router" KV layer that encodes
     // per-token adapter selection. -1 when the model has no such layer.
     int32_t  router_layer = -1;
@@ -561,6 +570,18 @@ struct llama_hparams {
 
     // number of effective layers (excludes nextn layers)
     uint32_t n_layer() const;
+
+    // the stored layer that a cache slot repeats, the slot itself when the model does not loop
+    int layer_phys(int il) const;
+
+    // describe a loop over the core [core_start, core_end) and give the extra passes slots of their own
+    void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes);
+
+    // describe a loop whose file already stores one set of slots per pass
+    void set_loop_slots(uint32_t n_phys, uint32_t passes);
+
+    // a model without a loop visits each stored layer once
+    void default_loop_geometry();
 
     // note that this function uses different SWA parameters from those in the hparams
     // note: inlined on purpose for performance reasons

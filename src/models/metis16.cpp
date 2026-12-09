@@ -29,15 +29,16 @@ void llama_model_metis16::load_arch_hparams(llama_model_loader & ml) {
     n_route    = hparams.metis_n_route;
     cont_limit = hparams.metis_cont_limit;
 
-    if (n_pass < 1 || hparams.n_layer() % n_pass != 0) {
-        throw std::runtime_error(format("metis16: %u layers do not split into %u passes", hparams.n_layer(), n_pass));
+    if (n_pass < 1) {
+        throw std::runtime_error(format("metis16: invalid pass count %u", n_pass));
     }
-    n_layer_phys = hparams.n_layer() / n_pass;
+    hparams.set_loop_slots(hparams.n_layer() / n_pass, n_pass);
+    n_layer_phys = hparams.loop.n_phys;
 
     bool has_attn = false;
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-        if (hparams.n_head_kv(il) != hparams.n_head_kv(il % n_layer_phys)) {
-            throw std::runtime_error(format("metis16: layer %u does not repeat the layout of layer %u", il, il % n_layer_phys));
+        if (hparams.n_head_kv(il) != hparams.n_head_kv(hparams.layer_phys(il))) {
+            throw std::runtime_error(format("metis16: layer %u does not repeat the layout of layer %u", il, hparams.layer_phys(il)));
         }
         hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
         has_attn = has_attn || !hparams.is_recr_impl[il];
@@ -161,7 +162,7 @@ void llama_model_metis16::load_arch_tensors(llama_model_loader &) {
 
     // the virtual layers of later passes share the physical layer's weights
     for (int il = n_layer_phys; il < n_layer; ++il) {
-        layers[il] = layers[il % n_layer_phys];
+        layers[il] = layers[hparams.layer_phys(il)];
     }
 }
 

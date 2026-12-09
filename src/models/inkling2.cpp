@@ -101,7 +101,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, TENSOR_NO_SCALE);
 
-    for (int i = 0; i < n_layer_phys(); ++i) {
+    for (int i = 0; i < (int) hparams.loop.n_phys; ++i) {
         auto & layer = layers[i];
 
         const int64_t n_head      = hparams.n_head(i);

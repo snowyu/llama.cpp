@@ -483,8 +483,6 @@ struct llama_model_nanbeige : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
-    int  n_loops = 1;
-    int  n_layer_phys = 0;
     bool skip_loop_final_norm = false;
 
     struct graph : public llm_graph_context {
@@ -2670,9 +2668,6 @@ struct llama_model_inkling2 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
-    // the layers stored in the file
-    virtual int n_layer_phys() const { return hparams.n_layer(); }
-
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
 
@@ -2732,15 +2727,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
 
-    int n_layer_phys() const override { return n_phys; }
-    int layer_phys(int il) const;
-
-    int      n_phys     = 0;
-    uint32_t core_start = 0;
-    uint32_t core_end   = 0;
-    uint32_t n_passes   = 0;
-    uint32_t gate_rank  = 0;
-    bool     varying    = false; // trained for a varying number of passes
+    uint32_t gate_rank = 0;
+    bool     varying   = false; // trained for a varying number of passes
 
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;

@@ -1,9 +1,11 @@
 #include "llama-hparams.h"
 
 #include "ggml.h"
+#include "llama-impl.h"
 
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 
 void llama_hparams::set_swa_pattern(uint32_t n_pattern, bool dense_first) {
     if (dense_first) {
@@ -361,6 +363,65 @@ bool llama_hparams::has_rope(uint32_t il) const {
 
 uint32_t llama_hparams::n_layer() const {
     return n_layer_all - n_layer_nextn;
+}
+
+int llama_hparams::layer_phys(int il) const {
+    if (loop.passes < 2 || (uint32_t) il < loop.n_phys) {
+        return il;
+    }
+
+    return loop.core_start + (il - loop.n_phys) % (loop.core_end - loop.core_start);
+}
+
+void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes) {
+    // the visit map covers the effective layers, nextn layers have no place in a loop
+    if (n_layer_nextn) {
+        throw std::runtime_error("a looped model cannot have nextn layers");
+    }
+
+    const uint32_t n_phys = n_layer();
+
+    // loop metadata is attacker-controlled, bound it before any arithmetic or indexing
+    if (passes < 1 || core_start >= core_end || core_end > n_phys) {
+        throw std::runtime_error(format("invalid loop core [%u, %u) over %u layers with %u passes", core_start, core_end, n_phys, passes));
+    }
+
+    const uint64_t n_slot = (uint64_t) n_phys + (uint64_t) (passes - 1) * (core_end - core_start);
+    if (n_slot > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("loop core [%u, %u) with %u passes needs %zu cache slots, the maximum is %d",
+                core_start, core_end, passes, (size_t) n_slot, LLAMA_MAX_LAYERS));
+    }
+
+    loop = { n_phys, core_start, core_end, passes };
+
+    // an extra slot repeats a stored layer, so it takes that layer's layout
+    for (uint32_t il = n_phys; il < n_slot; ++il) {
+        const uint32_t p = layer_phys(il);
+
+        n_head_arr[il]        = n_head_arr[p];
+        n_head_kv_arr[il]     = n_head_kv_arr[p];
+        n_ff_arr[il]          = n_ff_arr[p];
+        n_ff_exp_arr[il]      = n_ff_exp_arr[p];
+        n_expert_used_arr[il] = n_expert_used_arr[p];
+        is_swa_impl[il]       = is_swa_impl[p];
+        is_recr_impl[il]      = is_recr_impl[p];
+    }
+
+    n_layer_all = n_slot;
+}
+
+void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes) {
+    if (passes < 1 || n_phys < 1 || (uint64_t) n_phys * passes != n_layer()) {
+        throw std::runtime_error(format("the file stores %u cache slots, which is not %u passes over %u layers", n_layer(), passes, n_phys));
+    }
+
+    loop = { n_phys, 0, n_phys, passes };
+}
+
+void llama_hparams::default_loop_geometry() {
+    if (loop.n_phys == 0) {
+        loop = { n_layer(), 0, n_layer(), 1 };
+    }
 }
 
 bool llama_hparams::use_mrope() const {
