@@ -60,7 +60,7 @@ void llama_model_saver::add_kv(const enum llm_kv key, const char value) {
 template <typename Container>
 void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, const bool per_layer) {
     GGML_ASSERT(model != nullptr || !per_layer);
-    const size_t n_values = per_layer ? size_t(model->hparams.n_layer()) : value.size();
+    const size_t n_values = per_layer ? size_t(model->hparams.n_layer_stored()) : value.size();
     GGML_ASSERT(n_values <= value.size());
 
     if (n_values == 0) {
@@ -199,7 +199,26 @@ void llama_model_saver::add_kv_from_model() {
     if (hparams.n_embd_per_layer > 0) {
         add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,    hparams.n_embd_per_layer);
     }
-    add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer_all);
+    add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer_stored());
+    // a looped file describes the layers it stores plus the loop that repeats them, or the reload
+    // expands the cache slots differently and looks for weights that were never written
+    if (hparams.loop.passes > 1) {
+        switch (model->arch) {
+            case LLM_ARCH_INKLING2_LOOP:
+                add_kv(LLM_KV_LOOP_START,               hparams.loop.core_start);
+                add_kv(LLM_KV_LOOP_END,                 hparams.loop.core_end);
+                add_kv(LLM_KV_LOOP_COUNT,               hparams.loop.passes);
+                add_kv(LLM_KV_LOOP_GATE_RANK,           hparams.loop.gate_rank);
+                add_kv(LLM_KV_LOOP_VARYING,             hparams.loop.varying);
+                break;
+            case LLM_ARCH_NANBEIGE:
+                add_kv(LLM_KV_NUM_LOOPS,                hparams.loop.passes);
+                add_kv(LLM_KV_SKIP_LOOP_FINAL_NORM,     hparams.loop.skip_final_norm);
+                break;
+            default:
+                break; // the archs that store a set of layers per pass describe their loop with their own keys
+        }
+    }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
     add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp_arr, true);
@@ -208,11 +227,11 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
     add_kv(LLM_KV_EXPERT_CHUNK_FEED_FORWARD_LENGTH,  hparams.n_ff_chexp);
     add_kv(LLM_KV_SWIGLU_CLAMP, std::vector<float>(
-            hparams.swiglu_clamp.begin(), hparams.swiglu_clamp.begin() + hparams.n_layer_all));
+            hparams.swiglu_clamp.begin(), hparams.swiglu_clamp.begin() + hparams.n_layer_stored()));
     add_kv(LLM_KV_SWIGLU_CLAMP_EXP, std::vector<float>(
-            hparams.swiglu_clamp_exp.begin(), hparams.swiglu_clamp_exp.begin() + hparams.n_layer_all));
+            hparams.swiglu_clamp_exp.begin(), hparams.swiglu_clamp_exp.begin() + hparams.n_layer_stored()));
     add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, std::vector<float>(
-            hparams.swiglu_clamp_shexp.begin(), hparams.swiglu_clamp_shexp.begin() + hparams.n_layer_all));
+            hparams.swiglu_clamp_shexp.begin(), hparams.swiglu_clamp_shexp.begin() + hparams.n_layer_stored()));
     add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,             hparams.use_par_res);
     // add_kv(LLM_KV_TENSOR_DATA_LAYOUT,                ???);
     add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
@@ -259,7 +278,7 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_MUDD_TAP_COUNT,                    hparams.n_mudd_taps);
     if (hparams.n_mudd_taps > 0) {
         add_kv(LLM_KV_MUDD_TAP_INDICES, std::vector<int32_t>(
-                hparams.mudd_tap_idx.begin(), hparams.mudd_tap_idx.begin() + hparams.n_layer()*hparams.n_mudd_taps));
+                hparams.mudd_tap_idx.begin(), hparams.mudd_tap_idx.begin() + hparams.n_layer_stored()*hparams.n_mudd_taps));
     }
     add_kv(LLM_KV_TOKEN_SHIFT_COUNT,                 hparams.token_shift_count);
     add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,         hparams.n_moe_layer_step);
@@ -292,7 +311,7 @@ void llama_model_saver::add_kv_from_model() {
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         // never collapsed to a scalar: the loaders read a scalar as a period
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>(
-                hparams.is_swa_impl.begin(), hparams.is_swa_impl.begin() + hparams.n_layer_all));
+                hparams.is_swa_impl.begin(), hparams.is_swa_impl.begin() + hparams.n_layer_stored()));
     }
     add_kv(LLM_KV_ATTENTION_SCALE,                   hparams.f_attention_scale);
     add_kv(LLM_KV_ATTENTION_XSA_EPS,                 hparams.f_xsa_eps);
@@ -316,9 +335,9 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,    hparams.indexer_local_blocks);
     add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,           hparams.is_indexer_full_impl, true);
     if (hparams.n_layer_kv_from_start >= 0) {
-        add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS,    uint32_t(hparams.n_layer_all - hparams.n_layer_kv_from_start));
+        add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS,    uint32_t(hparams.n_layer_stored() - hparams.n_layer_kv_from_start));
     } else {
-        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        for (uint32_t il = 0; il < hparams.n_layer_stored(); ++il) {
             if (hparams.kv_source(il) != il) {
                 add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP, hparams.kv_source_impl, true);
                 break;
@@ -341,7 +360,7 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_DEEPSEEK4 || (hparams.dsv4_hc_mult > 0 && model->arch != LLM_ARCH_XING4_0)) {
         // the loader requires one compress ratio per layer, including nextn layers
         const std::vector<uint32_t> compress_ratios(
-                hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_all);
+                hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_stored());
         add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,         compress_ratios);
     } else {
         add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,         hparams.dsv4_compress_ratios, true);
@@ -356,7 +375,7 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_DEEPSEEK41) {
         std::vector<uint32_t> kv_src;
         std::vector<uint32_t> idx_src;
-        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        for (uint32_t il = 0; il < hparams.n_layer_stored(); ++il) {
             if (hparams.dsv41_kv_src[il] == (int32_t) il) {
                 kv_src.push_back(il);
             }
@@ -385,7 +404,7 @@ void llama_model_saver::add_kv_from_model() {
     // the PLE group only means anything whole: write all of it or none
     if (hparams.ple_n_heads > 0) {
         std::vector<uint32_t> ple_layers;
-        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        for (uint32_t il = 0; il < hparams.n_layer_stored(); ++il) {
             if (hparams.is_ple_impl[il]) {
                 ple_layers.push_back(il);
             }

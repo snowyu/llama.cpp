@@ -276,6 +276,15 @@ struct llama_layer_switch_lora {
     struct ggml_tensor * b_down = nullptr;
 };
 
+// the sublayer inputs that a looped model's cross-pass message controller writes into
+enum llama_loop_ctrl {
+    LOOP_CTRL_Q,
+    LOOP_CTRL_K,
+    LOOP_CTRL_V,
+    LOOP_CTRL_FFN,
+    LOOP_CTRL_COUNT,
+};
+
 struct llama_layer {
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
@@ -677,6 +686,13 @@ struct llama_layer {
     struct ggml_tensor * attn_res_query   = nullptr;
     struct ggml_tensor * ffn_post_conv    = nullptr;
     struct ggml_tensor * ffn_res_query    = nullptr;
+
+    // the cross-pass message controller a looped model carries on each layer of its loop core: the
+    // query of the mix that reads the previous pass, and the gate of each sublayer input it writes
+    struct ggml_tensor * loop_msg_query                    = nullptr;
+    struct ggml_tensor * loop_ctrl_down[LOOP_CTRL_COUNT]   = {};
+    struct ggml_tensor * loop_ctrl_gain[LOOP_CTRL_COUNT]   = {};
+    struct ggml_tensor * loop_ctrl_forget[LOOP_CTRL_COUNT] = {};
 
     struct llama_layer_posnet posnet;
 

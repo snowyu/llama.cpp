@@ -69,6 +69,9 @@ int main() {
         if (h.n_layer_offload() != 24) {
             throw std::runtime_error("expected 24 layers holding weights");
         }
+        if (h.n_layer_stored() != 24) {
+            throw std::runtime_error("expected a file of 24 layers");
+        }
 
         std::vector<int> phys;
         for (uint32_t il = 0; il < 24; ++il) {
@@ -91,6 +94,9 @@ int main() {
 
         if (h.n_layer_offload() != 2) {
             throw std::runtime_error("expected 2 layers holding weights");
+        }
+        if (h.n_layer_stored() != 2) {
+            throw std::runtime_error("expected a file of 2 layers");
         }
 
         test_expand(h, { 0, 1, 0, 1 });
@@ -115,6 +121,9 @@ int main() {
         if (h.n_layer_offload() != 2) {
             throw std::runtime_error("expected 2 layers holding weights");
         }
+        if (h.n_layer_stored() != 4) {
+            throw std::runtime_error("expected a file of 4 layers, this one stores a set per pass");
+        }
 
         test_expand(h, { 0, 1, 0, 1 });
         printf("%-40s | %u slots\n", "metis16 4 slots / 2 passes", h.n_layer_all);
@@ -131,6 +140,9 @@ int main() {
         }
         if (h.n_layer_offload() != 8) {
             throw std::runtime_error("expected 8 layers holding weights");
+        }
+        if (h.n_layer_stored() != 8) {
+            throw std::runtime_error("expected a file of 8 layers");
         }
 
         llama_hparams nextn = make_hparams(10);

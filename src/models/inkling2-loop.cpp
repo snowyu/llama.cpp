@@ -10,14 +10,14 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_LOOP_START,     core_start);
     ml.get_key(LLM_KV_LOOP_END,       core_end);
     ml.get_key(LLM_KV_LOOP_COUNT,     n_passes);
-    ml.get_key(LLM_KV_LOOP_GATE_RANK, gate_rank);
-    ml.get_key(LLM_KV_LOOP_VARYING,   varying, false);
+    ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop.gate_rank);
+    ml.get_key(LLM_KV_LOOP_VARYING,   hparams.loop.varying, false);
 
     const uint32_t block = hparams.attn_res_block_size;
     // a fixed loop needs at least 2 passes, a variable loop at least 1, and the core needs a prelude before it
-    if (n_passes < (varying ? 1u : 2u) || !gate_rank || !core_start || core_start % block || core_end % block) {
+    if (n_passes < (hparams.loop.varying ? 1u : 2u) || !hparams.loop.gate_rank || !core_start || core_start % block || core_end % block) {
         throw std::runtime_error(format("inkling2_loop: bad loop core [%u, %u) for block size %u, %u passes and gate rank %u",
-                core_start, core_end, block, n_passes, gate_rank));
+                core_start, core_end, block, n_passes, hparams.loop.gate_rank));
     }
 
     hparams.expand_loop_slots(core_start, core_end, n_passes);
@@ -27,22 +27,22 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
     llama_model_inkling2::load_arch_tensors(ml);
 
     const int64_t n_embd = hparams.n_embd;
-    const int64_t rank   = gate_rank;
+    const int64_t rank   = hparams.loop.gate_rank;
     const uint32_t core_start = hparams.loop.core_start;
     const uint32_t core_end   = hparams.loop.core_end;
     const llm_tensor down[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_Q_CTRL_DOWN,   LLM_TENSOR_LOOP_K_CTRL_DOWN,   LLM_TENSOR_LOOP_V_CTRL_DOWN,   LLM_TENSOR_LOOP_FFN_CTRL_DOWN   };
     const llm_tensor gain[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_Q_CTRL_GAIN,   LLM_TENSOR_LOOP_K_CTRL_GAIN,   LLM_TENSOR_LOOP_V_CTRL_GAIN,   LLM_TENSOR_LOOP_FFN_CTRL_GAIN   };
     const llm_tensor forget[LOOP_CTRL_COUNT] = { LLM_TENSOR_LOOP_Q_CTRL_FORGET, LLM_TENSOR_LOOP_K_CTRL_FORGET, LLM_TENSOR_LOOP_V_CTRL_FORGET, LLM_TENSOR_LOOP_FFN_CTRL_FORGET };
 
-    loop_layers.resize(core_end - core_start);
+    // the controller belongs to the layer it repeats, so the cache slots that repeat it share it
     for (uint32_t il = core_start; il < core_end; ++il) {
-        auto & l = loop_layers[il - core_start];
+        auto & layer = layers[il];
         // the q, k, v and ffn message queries
-        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
+        layer.loop_msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
-            l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
-            l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
-            l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
+            layer.loop_ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
+            layer.loop_ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
+            layer.loop_ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
         }
     }
 }
@@ -59,7 +59,6 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(c
 }
 
 llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
-    const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
     const int start  = hparams.loop.core_start;
     const int end    = hparams.loop.core_end;
     const int n_phys = hparams.loop.n_phys;
@@ -95,8 +94,8 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 cur = build_layer(il, ip, cur, blocks);
                 continue;
             }
-            const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            const auto & layer = model.layers[ip];
+            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, layer.loop_msg_query));
         }
     }
 

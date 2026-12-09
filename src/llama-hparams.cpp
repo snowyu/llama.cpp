@@ -378,6 +378,10 @@ uint32_t llama_hparams::n_layer_offload() const {
     return loop.passes > 1 ? loop.n_phys : n_layer_all;
 }
 
+uint32_t llama_hparams::n_layer_stored() const {
+    return loop.n_stored;
+}
+
 void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes) {
     // the visit map covers the effective layers, nextn layers have no place in a loop
     if (n_layer_nextn) {
@@ -397,7 +401,11 @@ void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, ui
                 core_start, core_end, passes, (size_t) n_slot, LLAMA_MAX_LAYERS));
     }
 
-    loop = { n_phys, core_start, core_end, passes };
+    loop.n_phys     = n_phys;
+    loop.core_start = core_start;
+    loop.core_end   = core_end;
+    loop.passes     = passes;
+    loop.n_stored   = n_phys; // the extra passes share the layers the file already stored
 
     // an extra slot repeats a stored layer, so it takes that layer's layout
     for (uint32_t il = n_phys; il < n_slot; ++il) {
@@ -420,12 +428,20 @@ void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes) {
         throw std::runtime_error(format("the file stores %u cache slots, which is not %u passes over %u layers", n_layer(), passes, n_phys));
     }
 
-    loop = { n_phys, 0, n_phys, passes };
+    loop.n_phys     = n_phys;
+    loop.core_start = 0;
+    loop.core_end   = n_phys;
+    loop.passes     = passes;
+    loop.n_stored   = n_layer(); // the file stores a set of layers per pass
 }
 
 void llama_hparams::default_loop_geometry() {
     if (loop.n_phys == 0) {
-        loop = { n_layer(), 0, n_layer(), 1 };
+        loop.n_phys     = n_layer();
+        loop.core_start = 0;
+        loop.core_end   = n_layer();
+        loop.passes     = 1;
+        loop.n_stored   = n_layer();
     }
 }
 

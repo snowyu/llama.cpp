@@ -6,8 +6,7 @@ void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
     uint32_t n_loops = 1;
     ml.get_key(LLM_KV_NUM_LOOPS, n_loops, false);
 
-    skip_loop_final_norm = false;
-    ml.get_key(LLM_KV_SKIP_LOOP_FINAL_NORM, skip_loop_final_norm, false);
+    ml.get_key(LLM_KV_SKIP_LOOP_FINAL_NORM, hparams.loop.skip_final_norm, false);
 
     // the file stores the layers once, each pass after the first gets cache slots of its own
     hparams.expand_loop_slots(0, hparams.n_layer(), n_loops);
@@ -56,8 +55,6 @@ std::unique_ptr<llm_graph_context> llama_model_nanbeige::build_arch_graph(const 
 
 llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
         llm_graph_context(params) {
-    const auto & nb = static_cast<const llama_model_nanbeige &>(model);
-
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -133,7 +130,7 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
         if (n_loops > 1 &&
             ((il + 1) % n_phys) == 0 &&
             (il + 1) < n_layer &&
-            !nb.skip_loop_final_norm) {
+            !hparams.loop.skip_final_norm) {
             cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, il);
             cb(cur, "loop_norm", il);
             inpL = cur;

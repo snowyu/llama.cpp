@@ -74,13 +74,17 @@ struct llama_hparams {
     uint32_t n_layer_nextn = 0;
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
-    // a looped model stores its layers once and runs the core [core_start, core_end) once per pass,
-    // each extra pass getting cache slots of its own
+    // a looped model runs the core [core_start, core_end) once per pass. the extra passes either reuse
+    // the stored layers or have slots of their own in the file, which is what n_stored records
     struct {
-        uint32_t n_phys     = 0; // layers stored in the file
+        uint32_t n_phys     = 0; // layers whose weights the passes share
         uint32_t core_start = 0;
         uint32_t core_end   = 0; // exclusive, equal to n_phys when the whole model repeats
         uint32_t passes     = 1;
+        uint32_t n_stored   = 0; // layers the file stores: n_phys when the passes share them
+        uint32_t gate_rank  = 0; // width of the cross-pass message controller, 0 when the carry needs no weights
+        bool     varying    = false; // trained for a varying number of passes
+        bool     skip_final_norm = false; // the passes before the last one skip the final norm
     } loop;
 
     // granite-switch: index of the single-head "router" KV layer that encodes
@@ -576,6 +580,9 @@ struct llama_hparams {
 
     // one past the highest layer that holds weights, cache slots excluded
     uint32_t n_layer_offload() const;
+
+    // one past the highest layer a file has to describe, cache slots excluded
+    uint32_t n_layer_stored() const;
 
     // describe a loop over the core [core_start, core_end) and give the extra passes slots of their own
     void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes);

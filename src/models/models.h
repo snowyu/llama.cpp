@@ -483,8 +483,6 @@ struct llama_model_nanbeige : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
-    bool skip_loop_final_norm = false;
-
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
     };
@@ -2668,16 +2666,6 @@ struct llama_model_inkling2 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
-    // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
-    enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
-
-    struct loop_layer {
-        ggml_tensor * msg_query = nullptr;
-        ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
-        ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
-        ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
-    };
-
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
@@ -2690,7 +2678,7 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * history,
                 llm_graph_input_rs * inp,
                 int64_t offset);
-        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const struct llama_layer & layer, int ctrl);
 
     protected:
         // the helpers alone, a derived graph builds its own body
@@ -2701,7 +2689,7 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * build_inputs();
         // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+                ggml_tensor * messages = nullptr);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
@@ -2726,12 +2714,6 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
-
-    uint32_t gate_rank = 0;
-    bool     varying   = false; // trained for a varying number of passes
-
-    // indexed by physical layer - core_start
-    std::vector<loop_layer> loop_layers;
 
     struct graph : public llama_model_inkling2::graph {
         graph(const llm_graph_params & params);
