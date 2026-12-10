@@ -59,6 +59,54 @@ static llama_hparams make_hparams(uint32_t n_layer) {
     return h;
 }
 
+// the order the trunk runs its steps, by the layer each step runs: [from, to) run once, [from, to) x passes
+// run the core once per pass
+struct run_range {
+    int from;
+    int to;
+    int times = 1;
+};
+
+static std::vector<int> core_then_tails(const std::vector<run_range> & ranges) {
+    std::vector<int> order;
+
+    for (const auto & r : ranges) {
+        for (int t = 0; t < r.times; ++t) {
+            for (int il = r.from; il < r.to; ++il) {
+                order.push_back(il);
+            }
+        }
+    }
+
+    return order;
+}
+
+// the walk a trunk graph takes: every step runs a cache slot of its own, and no slot is run twice
+static void test_trunk_walk(const llama_hparams & h, const std::vector<int> & expect_phys) {
+    if (h.n_layer() != expect_phys.size()) {
+        throw std::runtime_error("the trunk runs " + std::to_string(h.n_layer()) + " steps, expected " + std::to_string(expect_phys.size()));
+    }
+
+    std::vector<bool> seen(h.n_layer_all, false);
+
+    for (uint32_t step = 0; step < h.n_layer(); ++step) {
+        const uint32_t slot = h.trunk_slot(step);
+
+        if (slot >= h.n_layer_all) {
+            throw std::runtime_error("step " + std::to_string(step) + " runs slot " + std::to_string(slot) + ", past the " + std::to_string(h.n_layer_all) + " slots");
+        }
+        if (seen[slot]) {
+            throw std::runtime_error("step " + std::to_string(step) + " runs slot " + std::to_string(slot) + " twice");
+        }
+
+        seen[slot] = true;
+
+        if (h.layer_phys(slot) != expect_phys[step]) {
+            throw std::runtime_error("step " + std::to_string(step) + " runs layer " + std::to_string(h.layer_phys(slot)) + ", expected " + std::to_string(expect_phys[step]));
+        }
+    }
+}
+
 // a file that describes every cache slot: copy the layout of the layer each slot repeats, so the
 // geometry under test is the one such a file can have
 static void repeat_layout(llama_hparams & h, const std::vector<int> & expect_phys) {
@@ -83,10 +131,10 @@ static void test_expand(const llama_hparams & h, const std::vector<int> & expect
         }
     }
 
-    // every slot runs the layout of the layer whose weights it shares
+    // every slot runs the layout of the layer whose weights it shares, kept at the slot that runs that layer
     each_slot_layout(h, [&] (const char * what, const auto & a) {
         for (uint32_t il = 0; il < n_slot; ++il) {
-            if (a[il] != a[expect_phys[il]]) {
+            if (a[il] != a[h.slot_for_stored(expect_phys[il])]) {
                 throw std::runtime_error("slot " + std::to_string(il) + " does not repeat the " + what + " of layer " + std::to_string(expect_phys[il]));
             }
         }
@@ -131,6 +179,7 @@ int main() {
         }
 
         test_expand(h, phys);
+        test_trunk_walk(h, core_then_tails({ {0, 6}, {6, 18, 3}, {18, 24} }));
         if (h.loop.keys != LLAMA_LOOP_KEYS_CORE) {
             throw std::runtime_error("a file naming its loop core has to save it back that way");
         }
@@ -209,7 +258,8 @@ int main() {
     }
 
     // a looped model that also carries nextn / MTP layers: qwen4exp as a converted Loop4-HC would have it,
-    // 40 layers + 1 nextn block, core [12, 28) run 4 times. the nextn layer keeps its own slot and runs itself
+    // 40 layers + 1 nextn block, core [12, 28) run 4 times. the nextn layer keeps the slot its file names it by
+    // and runs itself, so the trunk walks around it
     {
         llama_hparams h = make_hparams(41);
         h.n_layer_nextn = 1;
@@ -224,15 +274,20 @@ int main() {
         if (h.n_layer_stored() != 41) {
             throw std::runtime_error("expected a file of 41 layers");
         }
-        if (h.n_layer_main() != 40 || h.layer_nextn(0) != 40) {
-            throw std::runtime_error("expected 40 stored layers before the nextn slot");
+        if (h.n_layer_main() != 40 || h.layer_nextn(0) != 88 || h.layer_nextn_stored(0) != 40 || h.layer_phys(88) != 40) {
+            throw std::runtime_error("expected the nextn slot after the trunk's, naming block 40");
+        }
+        // make_hparams gives every stored layer a layout of its own: the nextn layer's moved to its slot, and
+        // the slot the file named it by now runs a pass of the core
+        if (h.n_head_arr[88] != 41 || h.n_head_arr[40] != 13) {
+            throw std::runtime_error("expected the nextn layout to move to its slot, leaving block 40 to the loop");
         }
         if (h.loop.keys != LLAMA_LOOP_KEYS_CORE) {
             throw std::runtime_error("a file naming its loop core has to save it back that way");
         }
 
         std::vector<int> phys;
-        for (int il = 0; il < 41; ++il) {
+        for (int il = 0; il < 40; ++il) {
             phys.push_back(il);
         }
         for (int pass = 1; pass < 4; ++pass) {
@@ -240,9 +295,33 @@ int main() {
                 phys.push_back(il);
             }
         }
+        phys.push_back(40); // the nextn slot
 
         test_expand(h, phys);
+        test_trunk_walk(h, core_then_tails({ {0, 12}, {12, 28, 4}, {28, 40} }));
         printf("%-40s | %u slots\n", "40 layers + nextn, core [12,28) x4", h.n_layer_all);
+    }
+
+    // more than one nextn layer, and a loop over every layer: the nextn layers keep their slots and the trunk
+    // runs the passes over the layers before them
+    {
+        llama_hparams h = make_hparams(6);
+        h.n_layer_nextn = 2;
+        h.expand_loop_slots(0, 4, 3);
+
+        if (h.n_layer() != 12 || h.n_layer_stored() != 6 || h.n_layer_offload() != 6) {
+            throw std::runtime_error("expected 12 cache slots over a file of 6 layers");
+        }
+        if (h.layer_nextn(0) != 12 || h.layer_nextn(1) != 13 ||
+                h.layer_nextn_stored(0) != 4 || h.layer_nextn_stored(1) != 5) {
+            throw std::runtime_error("expected the nextn slots after the trunk's, naming blocks 4 and 5");
+        }
+
+        std::vector<int> phys = { 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5 };
+
+        test_expand(h, phys);
+        test_trunk_walk(h, core_then_tails({ {0, 4, 3} }));
+        printf("%-40s | %u slots\n", "4 layers + 2 nextn, all x3", h.n_layer_all);
     }
 
     // the other dialect, where the file stores a set of cache slots per pass: the nextn layer is the block

@@ -58,48 +58,61 @@ void llama_model_saver::add_kv(const enum llm_kv key, const char value) {
 }
 
 template <typename Container>
-void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, const bool per_layer) {
-    GGML_ASSERT(model != nullptr || !per_layer);
-    const size_t n_values = per_layer ? size_t(model->hparams.n_layer_stored()) : value.size();
-    GGML_ASSERT(n_values <= value.size());
-
-    if (n_values == 0) {
-        return;
-    }
-
-    if (per_layer) {
-        bool all_values_the_same = true;
-        for (size_t i = 1; i < n_values; ++i) {
-            if (value[i] != value[0]) {
-                all_values_the_same = false;
-                break;
-            }
-        }
-        if (all_values_the_same) {
-            add_kv(key, value[0]);
-            return;
-        }
-    }
-
+static void gguf_set_arr(gguf_context * ctx, const char * name, const Container & value) {
     if (std::is_same<typename Container::value_type, uint8_t>::value) {
-        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_UINT8, value.data(), n_values);
+        gguf_set_arr_data(ctx, name, GGUF_TYPE_UINT8, value.data(), value.size());
     } else if (std::is_same<typename Container::value_type, int8_t>::value) {
-        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_INT8, value.data(), n_values);
+        gguf_set_arr_data(ctx, name, GGUF_TYPE_INT8, value.data(), value.size());
     } else if (std::is_same<typename Container::value_type, uint32_t>::value) {
-        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_UINT32, value.data(), n_values);
+        gguf_set_arr_data(ctx, name, GGUF_TYPE_UINT32, value.data(), value.size());
     } else if (std::is_same<typename Container::value_type, bool>::value) {
-        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_BOOL, value.data(), n_values);
+        gguf_set_arr_data(ctx, name, GGUF_TYPE_BOOL, value.data(), value.size());
     } else if (std::is_same<typename Container::value_type, int32_t>::value) {
-        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_INT32, value.data(), n_values);
+        gguf_set_arr_data(ctx, name, GGUF_TYPE_INT32, value.data(), value.size());
     } else if (std::is_same<typename Container::value_type, uint64_t>::value) {
-        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_UINT64, value.data(), n_values);
+        gguf_set_arr_data(ctx, name, GGUF_TYPE_UINT64, value.data(), value.size());
     } else if (std::is_same<typename Container::value_type, float>::value) {
-        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_FLOAT32, value.data(), n_values);
+        gguf_set_arr_data(ctx, name, GGUF_TYPE_FLOAT32, value.data(), value.size());
     } else if (std::is_same<Container, std::string>::value) {
-        gguf_set_val_str(gguf_ctx, llm_kv(key).c_str(), reinterpret_cast<const char *>(value.data()));
+        gguf_set_val_str(ctx, name, reinterpret_cast<const char *>(value.data()));
     } else {
         GGML_ABORT("fatal error");
     }
+}
+
+template <typename Container>
+void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, const bool per_layer) {
+    GGML_ASSERT(model != nullptr || !per_layer);
+
+    if (!per_layer) {
+        if (value.size() == 0) {
+            return;
+        }
+
+        gguf_set_arr(gguf_ctx, llm_kv(key).c_str(), value);
+        return;
+    }
+
+    // a stored layer's description is kept by the cache slot that runs it: the trunk's layers keep the index
+    // the file names them by, a nextn layer keeps the slot a loop left it at
+    std::vector<typename Container::value_type> stored;
+
+    stored.reserve(model->hparams.n_layer_stored());
+    for (uint32_t l = 0; l < model->hparams.n_layer_stored(); ++l) {
+        stored.push_back(value[model->hparams.slot_for_stored(l)]);
+    }
+
+    if (stored.size() == 0) {
+        return;
+    }
+
+    // a value every layer shares is one value in the file
+    if (std::equal(stored.begin() + 1, stored.end(), stored.begin())) {
+        add_kv(key, stored[0]);
+        return;
+    }
+
+    gguf_set_arr(gguf_ctx, llm_kv(key).c_str(), stored);
 }
 
 void llama_model_saver::add_kv(const enum llm_kv key, const std::vector<std::string> & value) {
@@ -126,6 +139,19 @@ void llama_model_saver::add_tensor(const struct ggml_tensor * tensor) {
 
 void llama_model_saver::add_kv_from_model() {
     const llama_hparams & hparams = model->hparams;
+
+    // a per-layer array read in the order the file names its layers: each stored layer's description is kept by
+    // the cache slot that runs it, which a loop moves for a nextn layer
+    auto stored_column = [&](const auto & a) {
+        std::vector<std::decay_t<decltype(a[0])>> v;
+
+        v.reserve(hparams.n_layer_stored());
+        for (uint32_t l = 0; l < hparams.n_layer_stored(); ++l) {
+            v.push_back(a[hparams.slot_for_stored(l)]);
+        }
+
+        return v;
+    };
     const llama_vocab   & vocab   = model->vocab;
 
     const int32_t n_vocab = vocab.n_tokens();
@@ -230,12 +256,9 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_MOE_LATENT_SIZE,                   hparams.moe_latent_size);
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
     add_kv(LLM_KV_EXPERT_CHUNK_FEED_FORWARD_LENGTH,  hparams.n_ff_chexp);
-    add_kv(LLM_KV_SWIGLU_CLAMP, std::vector<float>(
-            hparams.swiglu_clamp.begin(), hparams.swiglu_clamp.begin() + hparams.n_layer_stored()));
-    add_kv(LLM_KV_SWIGLU_CLAMP_EXP, std::vector<float>(
-            hparams.swiglu_clamp_exp.begin(), hparams.swiglu_clamp_exp.begin() + hparams.n_layer_stored()));
-    add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, std::vector<float>(
-            hparams.swiglu_clamp_shexp.begin(), hparams.swiglu_clamp_shexp.begin() + hparams.n_layer_stored()));
+    add_kv(LLM_KV_SWIGLU_CLAMP,        stored_column(hparams.swiglu_clamp));
+    add_kv(LLM_KV_SWIGLU_CLAMP_EXP,    stored_column(hparams.swiglu_clamp_exp));
+    add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP,  stored_column(hparams.swiglu_clamp_shexp));
     add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,             hparams.use_par_res);
     // add_kv(LLM_KV_TENSOR_DATA_LAYOUT,                ???);
     add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
@@ -314,8 +337,7 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         // never collapsed to a scalar: the loaders read a scalar as a period
-        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>(
-                hparams.is_swa_impl.begin(), hparams.is_swa_impl.begin() + hparams.n_layer_stored()));
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, stored_column(hparams.is_swa_impl));
     }
     add_kv(LLM_KV_ATTENTION_SCALE,                   hparams.f_attention_scale);
     add_kv(LLM_KV_ATTENTION_XSA_EPS,                 hparams.f_xsa_eps);
@@ -342,7 +364,9 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS,    uint32_t(hparams.n_layer_stored() - hparams.n_layer_kv_from_start));
     } else {
         for (uint32_t il = 0; il < hparams.n_layer_stored(); ++il) {
-            if (hparams.kv_source(il) != il) {
+            const uint32_t slot = hparams.slot_for_stored(il);
+
+            if (hparams.kv_source(slot) != slot) {
                 add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP, hparams.kv_source_impl, true);
                 break;
             }
@@ -363,8 +387,7 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE, hparams.dsv4_compress_rope_base);
     if (model->arch == LLM_ARCH_DEEPSEEK4 || (hparams.dsv4_hc_mult > 0 && model->arch != LLM_ARCH_XING4_0)) {
         // the loader requires one compress ratio per layer, including nextn layers
-        const std::vector<uint32_t> compress_ratios(
-                hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_stored());
+        const std::vector<uint32_t> compress_ratios = stored_column(hparams.dsv4_compress_ratios);
         add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,         compress_ratios);
     } else {
         add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,         hparams.dsv4_compress_ratios, true);
@@ -409,7 +432,7 @@ void llama_model_saver::add_kv_from_model() {
     if (hparams.ple_n_heads > 0) {
         std::vector<uint32_t> ple_layers;
         for (uint32_t il = 0; il < hparams.n_layer_stored(); ++il) {
-            if (hparams.is_ple_impl[il]) {
+            if (hparams.is_ple_impl[hparams.slot_for_stored(il)]) {
                 ple_layers.push_back(il);
             }
         }

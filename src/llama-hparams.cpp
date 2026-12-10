@@ -398,7 +398,44 @@ uint32_t llama_hparams::layer_nextn(uint32_t i) const {
         GGML_ABORT("%s: nextn layer %u out of bounds (n_layer_nextn: %u)\n", __func__, i, n_layer_nextn);
     }
 
-    return n_layer_main() + i;
+    return n_layer() + i; // the nextn layers run themselves, in slots the loop leaves at the end
+}
+
+uint32_t llama_hparams::layer_nextn_stored(uint32_t i) const {
+    if (i >= n_layer_nextn) {
+        GGML_ABORT("%s: nextn layer %u out of bounds (n_layer_nextn: %u)\n", __func__, i, n_layer_nextn);
+    }
+
+    return n_layer_main() + i; // the block the file names the i-th nextn layer by
+}
+
+uint32_t llama_hparams::trunk_slot(uint32_t step) const {
+    if (step >= n_layer()) {
+        GGML_ABORT("%s: trunk step %u out of bounds (n_layer: %u)\n", __func__, step, n_layer());
+    }
+
+    // a file that describes a set of cache slots per pass numbers them in the order it runs them
+    if (loop.keys == LLAMA_LOOP_KEYS_NONE || loop.passes < 2) {
+        return step;
+    }
+
+    if (step < loop.core_start) {
+        return step; // the layers before the core run once, in the slots the file names them by
+    }
+
+    step -= loop.core_start;
+
+    const uint32_t len = loop.core_end - loop.core_start;
+
+    if (step < loop.passes * len) {
+        const uint32_t pass = step / len;
+        const uint32_t ip   = loop.core_start + step % len;
+
+        // the first pass runs the layer's own slot, the passes after it run the slots the loop added
+        return pass == 0 ? ip : loop.n_phys + (pass - 1) * len + (ip - loop.core_start);
+    }
+
+    return loop.core_end + (step - loop.passes * len); // the layers after the core run once, in their own slots
 }
 
 template <typename Field>
@@ -415,22 +452,33 @@ static void match_slot_layout_field(const char * what, Field & field, uint32_t i
 }
 
 void llama_hparams::match_loop_slot_layouts() {
-    for (uint32_t il = 0; il < n_layer_all; ++il) {
-        const uint32_t p = loop.slot_phys[il];
+    // a loop slot copies from a layer stored before it, so walking the slots backwards reads every source
+    // before anything has written over it
+    for (uint32_t i = 0; i < n_layer_all; ++i) {
+        const uint32_t il = n_layer_all - 1 - i;
+        const uint32_t p  = loop.slot_phys[il];
 
         if (p == il) {
             continue;
         }
 
-        // the cache a slot writes belongs to that slot: a repeated layer sharing the cache of another layer
-        // would run every pass against the state of one pass
-        if (kv_source_impl[il] != il || kv_source_impl[p] != p) {
+        // the cache a slot writes belongs to that slot: a layer that reads another layer's cache cannot be
+        // repeated, every pass would read the state one pass left
+        if (kv_source_impl[p] != p) {
             throw std::runtime_error(format("cache slot %u repeats layer %u, which cannot share another layer's cache", il, p));
         }
 
-        // a slot at or past the layers the file describes was added by the loop, and the file says nothing of
-        // its own about it
-        const bool described = il < loop.n_stored;
+        // a file that names a set of cache slots per pass also describes each slot's layout; a file that stores
+        // the layers once says nothing about the slots the loop added, so those take the layer's own
+        const bool described = loop.keys == LLAMA_LOOP_KEYS_NONE;
+
+        if (kv_source_impl[il] != il) {
+            if (described) {
+                throw std::runtime_error(format("cache slot %u repeats layer %u but reads another layer's cache", il, p));
+            }
+
+            kv_source_impl[il] = il;
+        }
 
         match_slot_layout_field("head count",                 n_head_arr,            il, p, described);
         match_slot_layout_field("kv head count",              n_head_kv_arr,         il, p, described);
@@ -476,14 +524,20 @@ void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, ui
     loop.keys       = keys;
     loop.n_stored   = n_phys + n_layer_nextn; // the extra passes share the layers the file already stored
 
-    // every stored layer keeps its own slot, the nextn layers included
-    for (uint32_t il = 0; il < n_layer_all; ++il) {
+    // the stored layers keep the slot their index names, the loop adds its slots after them, and the nextn
+    // layers move to the end: the trunk's slots stay one contiguous run, which is what the caches size by.
+    // the loop slots take the layout of the layer they repeat; the trunk walks them in the order it runs them
+    // (trunk_slot)
+    const uint32_t len = core_end - core_start;
+
+    for (uint32_t il = 0; il < n_phys; ++il) {
         loop.slot_phys[il] = il;
     }
-
-    // an extra slot repeats a stored layer, so it takes that layer's layout
     for (uint32_t i = 0; i < n_extra; ++i) {
-        loop.slot_phys[n_layer_all + i] = core_start + i % (core_end - core_start);
+        loop.slot_phys[n_phys + i] = core_start + i % len;
+    }
+    for (uint32_t i = 0; i < n_layer_nextn; ++i) {
+        loop.slot_phys[n_phys + n_extra + i] = n_phys + i;
     }
 
     n_layer_all += n_extra;

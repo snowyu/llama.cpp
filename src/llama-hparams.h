@@ -601,9 +601,27 @@ struct llama_hparams {
     // the stored layers the model proper runs, the nextn layers excluded: the only ones a loop may run
     uint32_t n_layer_main() const;
 
-    // the cache slot running the i-th nextn layer. those layers run themselves and keep the block index the
-    // file names them by, so they stay put while a loop appends its cache slots after them
+    // the cache slot running the i-th nextn layer. those layers run themselves, so a loop leaves them in the
+    // slots after the trunk's
     uint32_t layer_nextn(uint32_t i) const;
+
+    // the block index the file names the i-th nextn layer by: a loop moves the slot it runs in, not the block
+    uint32_t layer_nextn_stored(uint32_t i) const;
+
+    // a cache slot a nextn layer runs itself, instead of as a step of the trunk
+    bool is_nextn_slot(uint32_t slot) const {
+        return slot >= n_layer() && slot < n_layer_all;
+    }
+
+    // the cache slot that keeps the description of stored layer l: its own index for a layer the trunk runs in
+    // the slot the file names, the slot at the end of the trunk for a nextn layer a loop moved
+    uint32_t slot_for_stored(uint32_t l) const {
+        return l < n_layer_main() ? l : layer_nextn(l - n_layer_main());
+    }
+
+    // the cache slot the trunk runs at step `step` of its walk: the layers before the core, the core once per
+    // pass, the layers after the core. the nextn layers are not part of the walk
+    uint32_t trunk_slot(uint32_t step) const;
 
     // describe a loop over the core [core_start, core_end) and give the extra passes slots of their own
     void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes,
