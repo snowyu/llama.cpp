@@ -344,6 +344,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_vocab = 3072; // TODO: should be 4096, but user code cannot get `n_vocab_out` yet [TAG_LLAMA_N_VOCAB_OUT]
     } else if (arch == LLM_ARCH_HRM_TEXT) {
         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
+    } else if (arch == LLM_ARCH_MELLUM) {
+        n_layer = 3; // 2 layers the graph runs and 1 nextn layer it does not
     } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         n_embd  = 128;
         n_head  = 4;
@@ -882,6 +884,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
     }
 
+    if (arch == LLM_ARCH_MELLUM) {
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+    }
+
     if (arch == LLM_ARCH_MINICPM5_MOE) {
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 3.66f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
@@ -966,6 +972,37 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
+// a saved file has to describe every layer that holds weights, and no layer the model does not have
+static void check_saved_layers(const std::string & path, const llm_arch arch, const llama_model * model) {
+    gguf_context_ptr gguf(gguf_init_from_file(path.c_str(), { true, nullptr }));
+    if (!gguf) {
+        throw std::runtime_error(string_format("failed to read the saved model at %s", path.c_str()));
+    }
+
+    const auto get_u32 = [&](enum llm_kv key) {
+        const std::string name = llama_arch_kv_name(arch, key);
+        const int64_t     idx  = gguf_find_key(gguf.get(), name.c_str());
+        if (idx < 0) {
+            throw std::runtime_error(string_format("the saved model has no %s", name.c_str()));
+        }
+        return gguf_get_val_u32(gguf.get(), idx);
+    };
+
+    const uint32_t n_layers = llama_model_n_layer(model) + llama_model_n_layer_nextn(model);
+    const uint32_t n_stored = get_u32(LLM_KV_BLOCK_COUNT);
+
+    if (n_stored < (uint32_t) llama_model_n_layer_offload(model)) {
+        throw std::runtime_error(string_format("the saved model describes %u of the %d layers holding weights",
+                n_stored, llama_model_n_layer_offload(model)));
+    }
+    if (n_stored > n_layers) {
+        throw std::runtime_error(string_format("the saved model describes %u layers, the model has %u", n_stored, n_layers));
+    }
+    if (get_u32(LLM_KV_NEXTN_PREDICT_LAYERS) != (uint32_t) llama_model_n_layer_nextn(model)) {
+        throw std::runtime_error("the saved model lost the number of nextn layers");
+    }
+}
+
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
     return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
@@ -979,6 +1016,8 @@ static llama_model_ptr get_model(
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
+    // the fixtures with nextn layers are saved and read back, so their nextn weights are part of the model
+    model_params.load_mtp          = true;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
     model_params.devices = devs_copy.data();
@@ -1654,6 +1693,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         //     in turn uses to map the tensors to their simple equivalents - this is fundamentally incompatible
                         const std::string path = get_tmp_gguf_path();
                         llama_model_save_to_file(model_and_ctx_dev.first.get(), path.c_str());
+                        check_saved_layers(path, arch, model_and_ctx_dev.first.get());
                         FILE * file = fopen(path.c_str(), "rb");
                         GGML_ASSERT(file != nullptr);
 
