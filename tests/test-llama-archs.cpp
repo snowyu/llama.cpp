@@ -270,6 +270,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
     uint32_t n_layer = 2;
+    uint32_t n_nextn = 0; // the trailing nextn / MTP blocks the file stores and no pass runs
     if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
     } else if (arch == LLM_ARCH_MAION_CODER) {
@@ -344,8 +345,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_vocab = 3072; // TODO: should be 4096, but user code cannot get `n_vocab_out` yet [TAG_LLAMA_N_VOCAB_OUT]
     } else if (arch == LLM_ARCH_HRM_TEXT) {
         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
+    } else if (arch == LLM_ARCH_QWEN4EXP) {
+        // prelude 0, core 1 and 2 run twice, coda 3, and a nextn layer that keeps its own block
+        n_layer = 5;
+        n_nextn = 1;
     } else if (arch == LLM_ARCH_MELLUM) {
         n_layer = 3; // 2 layers the graph runs and 1 nextn layer it does not
+        n_nextn = 1;
     } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         n_embd  = 128;
         n_head  = 4;
@@ -579,8 +585,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));
         ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,  1.0e-6f);
         ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8));
-        // without this the QSA layers fall back to dense and go uncovered
-        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_layer, 4));
+        // without this the QSA layers fall back to dense and go uncovered; the nextn block runs dense
+        std::vector<uint32_t> compress_ratios(n_layer - n_nextn, 4);
+        compress_ratios.resize(n_layer, 0);
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, compress_ratios);
 
         // has_cell_ext() needs ple_n_heads here: the indexer cache serializes no ext without it
         const uint32_t ple_ngram_size      = 3;
@@ -605,6 +613,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,       std::vector<uint64_t>({ 1, 3, 5 }));
         ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,            ple_head_offsets);
         ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,        ple_head_vocab_sizes);
+
+        // the loop stores each layer once: the loader adds slots running layers 1 and 2 again, while the nextn
+        // layer keeps its block and runs itself
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(3));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
@@ -884,8 +898,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
     }
 
-    if (arch == LLM_ARCH_MELLUM) {
-        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+    if (n_nextn) {
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn);
     }
 
     if (arch == LLM_ARCH_MINICPM5_MOE) {

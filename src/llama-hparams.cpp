@@ -389,6 +389,18 @@ uint32_t llama_hparams::n_layer_stored() const {
     return loop.n_stored;
 }
 
+uint32_t llama_hparams::n_layer_main() const {
+    return n_layer_stored() - n_layer_nextn;
+}
+
+uint32_t llama_hparams::layer_nextn(uint32_t i) const {
+    if (i >= n_layer_nextn) {
+        GGML_ABORT("%s: nextn layer %u out of bounds (n_layer_nextn: %u)\n", __func__, i, n_layer_nextn);
+    }
+
+    return n_layer_main() + i;
+}
+
 template <typename Field>
 static void match_slot_layout_field(const char * what, Field & field, uint32_t il, uint32_t p, bool described) {
     if (field[il] == field[p]) {
@@ -442,7 +454,8 @@ void llama_hparams::match_loop_slot_layouts() {
     }
 }
 
-void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes) {
+void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes,
+        enum llama_loop_keys keys) {
     const uint32_t n_phys = n_layer(); // the layers the passes share; the nextn layers are not part of the loop
 
     // loop metadata is attacker-controlled, bound it before any arithmetic or indexing
@@ -460,6 +473,7 @@ void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, ui
     loop.core_start = core_start;
     loop.core_end   = core_end;
     loop.passes     = passes;
+    loop.keys       = keys;
     loop.n_stored   = n_phys + n_layer_nextn; // the extra passes share the layers the file already stored
 
     // every stored layer keeps its own slot, the nextn layers included
@@ -525,6 +539,7 @@ void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes, const uint3
     loop.core_start = 0;
     loop.core_end   = n_phys;
     loop.passes     = passes;
+    loop.keys       = LLAMA_LOOP_KEYS_NONE; // the geometry follows from the slots this file describes
     loop.n_stored   = n_layer_all; // the file describes a set of layers per pass, nextn layers included
 
     // the file describes every cache slot, so a slot that shares a layer's weights has to describe that layout

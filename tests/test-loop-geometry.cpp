@@ -131,13 +131,16 @@ int main() {
         }
 
         test_expand(h, phys);
+        if (h.loop.keys != LLAMA_LOOP_KEYS_CORE) {
+            throw std::runtime_error("a file naming its loop core has to save it back that way");
+        }
         printf("%-40s | %u slots\n", "inkling2_loop core [6,18) x3", h.n_layer_all);
     }
 
     // nanbeige: the whole model repeats
     {
         llama_hparams h = make_hparams(2);
-        h.expand_loop_slots(0, 2, 2);
+        h.expand_loop_slots(0, 2, 2, LLAMA_LOOP_KEYS_NUM_LOOPS);
 
         if (h.n_layer_offload() != 2) {
             throw std::runtime_error("expected 2 layers holding weights");
@@ -147,6 +150,9 @@ int main() {
         }
 
         test_expand(h, { 0, 1, 0, 1 });
+        if (h.loop.keys != LLAMA_LOOP_KEYS_NUM_LOOPS) {
+            throw std::runtime_error("a file naming its loop by num_loops has to save it back that way");
+        }
         printf("%-40s | %u slots\n", "nanbeige 2 layers x2", h.n_layer_all);
     }
 
@@ -168,6 +174,9 @@ int main() {
         }
 
         test_expand(h, { 0, 1, 0, 1 });
+        if (h.loop.keys != LLAMA_LOOP_KEYS_NONE) {
+            throw std::runtime_error("a file storing a slot per pass has no loop key to save back");
+        }
         printf("%-40s | %u slots\n", "metis16 4 slots / 2 passes", h.n_layer_all);
     }
 
@@ -215,6 +224,12 @@ int main() {
         if (h.n_layer_stored() != 41) {
             throw std::runtime_error("expected a file of 41 layers");
         }
+        if (h.n_layer_main() != 40 || h.layer_nextn(0) != 40) {
+            throw std::runtime_error("expected 40 stored layers before the nextn slot");
+        }
+        if (h.loop.keys != LLAMA_LOOP_KEYS_CORE) {
+            throw std::runtime_error("a file naming its loop core has to save it back that way");
+        }
 
         std::vector<int> phys;
         for (int il = 0; il < 41; ++il) {
@@ -245,6 +260,9 @@ int main() {
         if (h.n_layer_stored() != 5) {
             throw std::runtime_error("expected a file of 4 cache slots and a nextn layer");
         }
+        if (h.n_layer_main() != 4 || h.layer_nextn(0) != 4) {
+            throw std::runtime_error("expected the nextn layer to follow the stored cache slots");
+        }
 
         test_expand(h, { 0, 1, 0, 1, 4 });
         printf("%-40s | %u slots\n", "2 layers x2 + nextn", h.n_layer_all);
@@ -274,6 +292,14 @@ int main() {
         }
         if (nextn.n_layer_stored() != 10) {
             throw std::runtime_error("expected a file that describes the nextn layers too");
+        }
+        if (nextn.n_layer_main() != 8 || nextn.layer_nextn(0) != 8 || nextn.layer_nextn(1) != 9) {
+            throw std::runtime_error("expected the nextn layers to sit after the layers the model runs");
+        }
+        for (uint32_t i = 0; i < nextn.n_layer_nextn; ++i) {
+            if (nextn.layer_phys(nextn.layer_nextn(i)) != (int) nextn.layer_nextn(i)) {
+                throw std::runtime_error("a nextn layer runs itself");
+            }
         }
 
         printf("%-40s | ok\n", "no loop");

@@ -1810,11 +1810,12 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // for decision models
     ml.get_arr(LLM_KV_DECISION_LABELS, decision_labels, false);
 
+    // the model proper visits each stored layer once until an arch says otherwise; the archs that loop replace
+    // this map in load_arch_hparams(). setting it here keeps the layer counts valid for the whole load
+    hparams.default_loop_geometry();
+
     // per-arch hparams
     load_arch_hparams(ml);
-
-    // archs that loop set a visit map in load_arch_hparams(), the rest visit each stored layer once
-    hparams.default_loop_geometry();
 
     pimpl->n_bytes = ml.n_bytes;
 

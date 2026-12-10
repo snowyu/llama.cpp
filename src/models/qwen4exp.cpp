@@ -170,6 +170,22 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         case 48: type = LLM_TYPE_A3B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // a looped qwen4exp stores its layers once and runs the core [start, end) once per pass. the message carry
+    // of the loops outside llama.cpp needs weights this model has no place for, so a loop here runs the core
+    // again and hands the trunk residual straight to the next pass
+    uint32_t n_passes = 1;
+    ml.get_key(LLM_KV_LOOP_COUNT, n_passes, false);
+
+    if (n_passes > 1) {
+        uint32_t core_start = 0;
+        uint32_t core_end   = 0;
+
+        ml.get_key(LLM_KV_LOOP_START, core_start);
+        ml.get_key(LLM_KV_LOOP_END,   core_end);
+
+        hparams.expand_loop_slots(core_start, core_end, n_passes);
+    }
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -315,12 +331,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
     };
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = 0; il < (int) hparams.n_layer_main(); ++il) {
         load_block(il, trunk_flags);
     }
 
-    // the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream
-    for (int il = n_layer; il < n_layer_all; ++il) {
+    // the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream. it
+    // keeps the block the file names it by, and the cache slots a loop adds are appended after it
+    for (uint32_t i = 0; i < hparams.n_layer_nextn; ++i) {
+        const int il = hparams.layer_nextn(i);
+
         load_block(il, mtp_flags);
 
         auto & nextn = layers[il].nextn;
@@ -595,7 +614,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const int64_t hc = hparams.dsv4_hc_mult;
     GGML_ASSERT(hparams.n_embd_out() == (uint32_t) (n_embd*hc) && "qwen4exp MTP hidden width mismatch");
 
-    const int il = hparams.n_layer();
+    const int il = hparams.layer_nextn(0);
     const auto & layer = model.layers[il];
 
     GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&

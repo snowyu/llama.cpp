@@ -203,15 +203,19 @@ void llama_model_saver::add_kv_from_model() {
     // a looped file describes the layers it stores plus the loop that repeats them, or the reload
     // expands the cache slots differently and looks for weights that were never written
     if (hparams.loop.passes > 1) {
-        switch (model->arch) {
-            case LLM_ARCH_INKLING2_LOOP:
+        switch (hparams.loop.keys) {
+            case LLAMA_LOOP_KEYS_CORE:
                 add_kv(LLM_KV_LOOP_START,               hparams.loop.core_start);
                 add_kv(LLM_KV_LOOP_END,                 hparams.loop.core_end);
                 add_kv(LLM_KV_LOOP_COUNT,               hparams.loop.passes);
-                add_kv(LLM_KV_LOOP_GATE_RANK,           hparams.loop.gate_rank);
-                add_kv(LLM_KV_LOOP_VARYING,             hparams.loop.varying);
+                if (hparams.loop.gate_rank) {
+                    add_kv(LLM_KV_LOOP_GATE_RANK,       hparams.loop.gate_rank);
+                }
+                if (hparams.loop.varying) {
+                    add_kv(LLM_KV_LOOP_VARYING,         hparams.loop.varying);
+                }
                 break;
-            case LLM_ARCH_NANBEIGE:
+            case LLAMA_LOOP_KEYS_NUM_LOOPS:
                 add_kv(LLM_KV_NUM_LOOPS,                hparams.loop.passes);
                 add_kv(LLM_KV_SKIP_LOOP_FINAL_NORM,     hparams.loop.skip_final_norm);
                 break;

@@ -13,6 +13,13 @@
 #define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp, deepseek41 (all hash modules)
 #define LLAMA_MAX_PLE_HEADS 64 // qwen4exp, deepseek41 (all hash modules)
 
+// a looped model names its geometry one of three ways; the loader records which one the file used
+enum llama_loop_keys {
+    LLAMA_LOOP_KEYS_NONE       = 0, // the file describes a set of cache slots per pass: nothing to write back
+    LLAMA_LOOP_KEYS_CORE       = 1, // {arch}.loop.{start,end,count}, plus gate_rank and varying when set
+    LLAMA_LOOP_KEYS_NUM_LOOPS  = 2, // {arch}.num_loops, plus skip_loop_final_norm
+};
+
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX        = 1,
@@ -89,6 +96,9 @@ struct llama_hparams {
 
         // the visit map: cache slot il runs the stored layer slot_phys[il], itself when nothing repeats
         std::array<uint32_t, LLAMA_MAX_LAYERS> slot_phys = {};
+
+        // the keys a file used to say it loops, so that saving writes back the keys loading reads
+        uint8_t keys = LLAMA_LOOP_KEYS_NONE;
     } loop;
 
     // granite-switch: index of the single-head "router" KV layer that encodes
@@ -588,8 +598,16 @@ struct llama_hparams {
     // one past the highest layer a file has to describe, cache slots excluded
     uint32_t n_layer_stored() const;
 
+    // the stored layers the model proper runs, the nextn layers excluded: the only ones a loop may run
+    uint32_t n_layer_main() const;
+
+    // the cache slot running the i-th nextn layer. those layers run themselves and keep the block index the
+    // file names them by, so they stay put while a loop appends its cache slots after them
+    uint32_t layer_nextn(uint32_t i) const;
+
     // describe a loop over the core [core_start, core_end) and give the extra passes slots of their own
-    void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes);
+    void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes,
+            enum llama_loop_keys keys = LLAMA_LOOP_KEYS_CORE);
 
     // describe a loop whose file describes every cache slot: the slots run `cycle` once per pass, and the
     // cycle lists the stored layer of each slot of one pass in the order the pass runs them

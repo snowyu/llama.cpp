@@ -9,7 +9,7 @@ void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SKIP_LOOP_FINAL_NORM, hparams.loop.skip_final_norm, false);
 
     // the file stores the layers once, each pass after the first gets cache slots of its own
-    hparams.expand_loop_slots(0, hparams.n_layer(), n_loops);
+    hparams.expand_loop_slots(0, hparams.n_layer(), n_loops, LLAMA_LOOP_KEYS_NUM_LOOPS);
 
     type = LLM_TYPE_UNKNOWN;
 }
