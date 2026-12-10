@@ -165,6 +165,57 @@ int main() {
         printf("%-40s | %u slots\n", "two stacks of 2, 2 passes", h.n_layer_all);
     }
 
+    // a looped model that also carries nextn / MTP layers: qwen4exp as a converted Loop4-HC would have it,
+    // 40 layers + 1 nextn block, core [12, 28) run 4 times. the nextn layer keeps its own slot and runs itself
+    {
+        llama_hparams h = make_hparams(41);
+        h.n_layer_nextn = 1;
+        h.expand_loop_slots(12, 28, 4);
+
+        if (h.n_layer() != 88) {
+            throw std::runtime_error("expected 40 stored layers plus 48 cache slots");
+        }
+        if (h.n_layer_offload() != 41) {
+            throw std::runtime_error("expected the 40 shared layers and the nextn layer to hold weights");
+        }
+        if (h.n_layer_stored() != 41) {
+            throw std::runtime_error("expected a file of 41 layers");
+        }
+
+        std::vector<int> phys;
+        for (int il = 0; il < 41; ++il) {
+            phys.push_back(il);
+        }
+        for (int pass = 1; pass < 4; ++pass) {
+            for (int il = 12; il < 28; ++il) {
+                phys.push_back(il);
+            }
+        }
+
+        test_expand(h, phys);
+        printf("%-40s | %u slots\n", "40 layers + nextn, core [12,28) x4", h.n_layer_all);
+    }
+
+    // the other dialect, where the file stores a set of cache slots per pass: the nextn layer is the block
+    // after the slots it stores, and no pass runs it
+    {
+        llama_hparams h = make_hparams(5);
+        h.n_layer_nextn = 1;
+        repeat_layout(h, { 0, 1, 0, 1, 4 });
+
+        h.set_loop_slots(2, 2);
+
+        if (h.n_layer_offload() != 3) {
+            throw std::runtime_error("expected 2 shared layers plus the nextn layer to hold weights");
+        }
+        if (h.n_layer_stored() != 5) {
+            throw std::runtime_error("expected a file of 4 cache slots and a nextn layer");
+        }
+
+        test_expand(h, { 0, 1, 0, 1, 4 });
+        printf("%-40s | %u slots\n", "2 layers x2 + nextn", h.n_layer_all);
+    }
+
     // a model without a loop visits each stored layer once, including nextn layers
     {
         llama_hparams h = make_hparams(8);
@@ -199,7 +250,14 @@ int main() {
     expect_error("empty loop core",                  [] { make_hparams(4).expand_loop_slots(2, 2, 2); });
     expect_error("loop core past the layers",        [] { make_hparams(4).expand_loop_slots(0, 5, 2); });
     expect_error("loop past LLAMA_MAX_LAYERS",       [] { make_hparams(2).expand_loop_slots(0, 2, 1000); });
-    expect_error("loop over a model with nextn",     [] { llama_hparams h = make_hparams(4); h.n_layer_nextn = 1; h.expand_loop_slots(0, 4, 2); });
+    const auto with_nextn = [] (uint32_t n_layer_all, uint32_t n_nextn) {
+        llama_hparams h = make_hparams(n_layer_all);
+        h.n_layer_nextn = n_nextn;
+        return h;
+    };
+
+    expect_error("loop core over the nextn layer",   [&] { with_nextn(4, 1).expand_loop_slots(0, 4, 2); });
+    expect_error("cycle that runs the nextn layer",  [&] { with_nextn(5, 1).set_loop_slots(5, 1); });
     expect_error("slots that are not whole passes",  [] { make_hparams(3).set_loop_slots(2, 2); });
     expect_error("pass over no layers",              [] { make_hparams(4).set_loop_slots(0, 1); });
 

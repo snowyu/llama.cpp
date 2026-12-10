@@ -75,18 +75,19 @@ struct llama_hparams {
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
     // a looped model runs the core [core_start, core_end) once per pass. the extra passes either reuse
-    // the stored layers or have slots of their own in the file, which is what n_stored records
+    // the stored layers or have slots of their own in the file, which is what n_stored records. the
+    // nextn layers of a model are never part of the loop: they keep their own slot and run themselves
     struct {
-        uint32_t n_phys     = 0; // layers whose weights the passes share, cache slots excluded
+        uint32_t n_phys     = 0; // layers whose weights the passes share, cache slots and nextn layers excluded
         uint32_t core_start = 0;
         uint32_t core_end   = 0; // exclusive, equal to n_phys when the whole model repeats
         uint32_t passes     = 1;
-        uint32_t n_stored   = 0; // layers a file has to describe: n_phys when the passes share them
+        uint32_t n_stored   = 0; // layers a file has to describe, nextn layers included
         uint32_t gate_rank  = 0; // width of the cross-pass message controller, 0 when the carry needs no weights
         bool     varying    = false; // trained for a varying number of passes
         bool     skip_final_norm = false; // the passes before the last one skip the final norm
 
-        // the visit map: cache slot il runs the stored layer slot_phys[il]
+        // the visit map: cache slot il runs the stored layer slot_phys[il], itself when nothing repeats
         std::array<uint32_t, LLAMA_MAX_LAYERS> slot_phys = {};
     } loop;
 
