@@ -25,6 +25,19 @@ static llama_hparams make_hparams(uint32_t n_layer) {
     return h;
 }
 
+// a file that describes every cache slot: copy the layout of the layer each slot repeats, so the
+// geometry under test is the one such a file can have
+static void repeat_layout(llama_hparams & h, const std::vector<int> & expect_phys) {
+    for (uint32_t il = 0; il < h.n_layer_all; ++il) {
+        const uint32_t p = expect_phys[il];
+
+        h.n_head_kv_arr[il]        = h.n_head_kv_arr[p];
+        h.n_ff_arr[il]             = h.n_ff_arr[p];
+        h.is_swa_impl[il]          = h.is_swa_impl[p];
+        h.is_recr_impl[il]         = h.is_recr_impl[p];
+    }
+}
+
 // a file that stores the layers once and runs the core [core_start, core_end) once per pass
 static void test_expand(const llama_hparams & h, const std::vector<int> & expect_phys) {
     const uint32_t n_slot = h.n_layer_all;
@@ -106,12 +119,7 @@ int main() {
     // metis16: the file already stores one set of cache slots per pass, so the layouts it stores repeat
     {
         llama_hparams h = make_hparams(4);
-        for (uint32_t il = 2; il < 4; ++il) {
-            h.n_head_kv_arr[il] = h.n_head_kv_arr[il - 2];
-            h.n_ff_arr[il]      = h.n_ff_arr[il - 2];
-            h.is_swa_impl[il]   = h.is_swa_impl[il - 2];
-            h.is_recr_impl[il]  = h.is_recr_impl[il - 2];
-        }
+        repeat_layout(h, { 0, 1, 0, 1 });
 
         h.set_loop_slots(2, 2);
 
@@ -127,6 +135,34 @@ int main() {
 
         test_expand(h, { 0, 1, 0, 1 });
         printf("%-40s | %u slots\n", "metis16 4 slots / 2 passes", h.n_layer_all);
+    }
+
+    // a file whose pass runs a low stack of 2 layers twice, then a high stack of 2 layers once
+    {
+        const std::vector<uint32_t> cycle = { 0, 1, 0, 1, 2, 3 };
+
+        std::vector<int> phys;
+        for (int pass = 0; pass < 2; ++pass) {
+            phys.insert(phys.end(), cycle.begin(), cycle.end());
+        }
+
+        llama_hparams h = make_hparams(12);
+        repeat_layout(h, phys);
+
+        h.set_loop_slots(4, 2, cycle.data(), cycle.size());
+
+        if (h.n_layer_all != 12) {
+            throw std::runtime_error("the slots of this file must not be expanded");
+        }
+        if (h.n_layer_offload() != 4) {
+            throw std::runtime_error("expected 4 layers holding weights");
+        }
+        if (h.n_layer_stored() != 12) {
+            throw std::runtime_error("expected a file of 12 layers, this one stores a set per pass");
+        }
+
+        test_expand(h, phys);
+        printf("%-40s | %u slots\n", "two stacks of 2, 2 passes", h.n_layer_all);
     }
 
     // a model without a loop visits each stored layer once, including nextn layers
@@ -151,6 +187,9 @@ int main() {
         if (nextn.n_layer_offload() != 10) {
             throw std::runtime_error("expected the nextn layers to hold weights too");
         }
+        if (nextn.n_layer_stored() != 10) {
+            throw std::runtime_error("expected a file that describes the nextn layers too");
+        }
 
         printf("%-40s | ok\n", "no loop");
     }
@@ -162,6 +201,30 @@ int main() {
     expect_error("loop past LLAMA_MAX_LAYERS",       [] { make_hparams(2).expand_loop_slots(0, 2, 1000); });
     expect_error("loop over a model with nextn",     [] { llama_hparams h = make_hparams(4); h.n_layer_nextn = 1; h.expand_loop_slots(0, 4, 2); });
     expect_error("slots that are not whole passes",  [] { make_hparams(3).set_loop_slots(2, 2); });
+    expect_error("pass over no layers",              [] { make_hparams(4).set_loop_slots(0, 1); });
+
+    const std::vector<uint32_t> cycle  = { 0, 1, 2, 3 };
+    const std::vector<uint32_t> beyond = { 0, 4 };   // a stack the file does not store
+    const std::vector<uint32_t> unused = { 0, 1 };   // 2 and 3 are stored but never run
+
+    // a file of two passes over the cycle
+    const auto two_passes = [] (const std::vector<uint32_t> & c, uint32_t n_phys) {
+        return [&] { make_hparams(c.size() * 2).set_loop_slots(n_phys, 2, c.data(), c.size()); };
+    };
+
+    expect_error("cycle that is not whole passes",   [&] { make_hparams(6).set_loop_slots(4, 2, cycle.data(), cycle.size()); });
+    expect_error("a pass over an unstored layer",    two_passes(beyond, 4));
+    expect_error("stored layers no pass runs",       two_passes(unused, 4));
+
+    {
+        // a slot sharing a layer's weights cannot describe a different shape
+        std::vector<uint32_t> pattern = { 0, 1 };
+        expect_error("a slot that does not repeat its layer", [&] {
+            llama_hparams h = make_hparams(4);
+            h.n_ff_arr[3] = 999;
+            h.set_loop_slots(2, 2, pattern.data(), pattern.size());
+        });
+    }
 
     return 0;
 }

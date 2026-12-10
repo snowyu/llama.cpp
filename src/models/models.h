@@ -2713,7 +2713,6 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     llama_model_inkling2_loop(const struct llama_model_params & params) : llama_model_inkling2(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    void post_arch_tensors(llama_model_loader & ml) override;
 
     struct graph : public llama_model_inkling2::graph {
         graph(const llm_graph_params & params);

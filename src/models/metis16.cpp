@@ -37,9 +37,6 @@ void llama_model_metis16::load_arch_hparams(llama_model_loader & ml) {
 
     bool has_attn = false;
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-        if (hparams.n_head_kv(il) != hparams.n_head_kv(hparams.layer_phys(il))) {
-            throw std::runtime_error(format("metis16: layer %u does not repeat the layout of layer %u", il, hparams.layer_phys(il)));
-        }
         hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
         has_attn = has_attn || !hparams.is_recr_impl[il];
     }
@@ -158,11 +155,6 @@ void llama_model_metis16::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate_shexp   = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,   "weight", il), {n_latent, n_ff_shexp}, 0);
         layer.ffn_up_shexp     = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", il), {n_latent, n_ff_shexp}, 0);
         layer.ffn_down_shexp   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", il), {n_ff_shexp, n_latent}, 0);
-    }
-
-    // the virtual layers of later passes share the physical layer's weights
-    for (int il = n_layer_phys; il < n_layer; ++il) {
-        layers[il] = layers[hparams.layer_phys(il)];
     }
 }
 

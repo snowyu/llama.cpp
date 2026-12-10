@@ -42,11 +42,6 @@ void llama_model_nanbeige::load_arch_tensors(llama_model_loader &) {
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
     }
-
-    // Share physical weights across loops; each slot still has its own KV index.
-    for (int il = n_phys; il < (int) n_layer; ++il) {
-        layers[il] = layers[hparams.layer_phys(il)];
-    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_nanbeige::build_arch_graph(const llm_graph_params & params) const {

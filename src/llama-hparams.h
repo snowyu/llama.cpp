@@ -77,14 +77,17 @@ struct llama_hparams {
     // a looped model runs the core [core_start, core_end) once per pass. the extra passes either reuse
     // the stored layers or have slots of their own in the file, which is what n_stored records
     struct {
-        uint32_t n_phys     = 0; // layers whose weights the passes share
+        uint32_t n_phys     = 0; // layers whose weights the passes share, cache slots excluded
         uint32_t core_start = 0;
         uint32_t core_end   = 0; // exclusive, equal to n_phys when the whole model repeats
         uint32_t passes     = 1;
-        uint32_t n_stored   = 0; // layers the file stores: n_phys when the passes share them
+        uint32_t n_stored   = 0; // layers a file has to describe: n_phys when the passes share them
         uint32_t gate_rank  = 0; // width of the cross-pass message controller, 0 when the carry needs no weights
         bool     varying    = false; // trained for a varying number of passes
         bool     skip_final_norm = false; // the passes before the last one skip the final norm
+
+        // the visit map: cache slot il runs the stored layer slot_phys[il]
+        std::array<uint32_t, LLAMA_MAX_LAYERS> slot_phys = {};
     } loop;
 
     // granite-switch: index of the single-head "router" KV layer that encodes
@@ -587,8 +590,9 @@ struct llama_hparams {
     // describe a loop over the core [core_start, core_end) and give the extra passes slots of their own
     void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes);
 
-    // describe a loop whose file already stores one set of slots per pass
-    void set_loop_slots(uint32_t n_phys, uint32_t passes);
+    // describe a loop whose file describes every cache slot: the slots run `cycle` once per pass, and the
+    // cycle lists the stored layer of each slot of one pass in the order the pass runs them
+    void set_loop_slots(uint32_t n_phys, uint32_t passes, const uint32_t * cycle = nullptr, uint32_t n_cycle = 0);
 
     // a model without a loop visits each stored layer once
     void default_loop_geometry();

@@ -366,16 +366,16 @@ uint32_t llama_hparams::n_layer() const {
 }
 
 int llama_hparams::layer_phys(int il) const {
-    if (loop.passes < 2 || (uint32_t) il < loop.n_phys) {
-        return il;
+    if (il >= 0 && (uint32_t) il < n_layer_all) {
+        return loop.slot_phys[il];
     }
 
-    return loop.core_start + (il - loop.n_phys) % (loop.core_end - loop.core_start);
+    GGML_ABORT("%s: il (%d) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all);
 }
 
 uint32_t llama_hparams::n_layer_offload() const {
-    // the slots of a looped model repeat the weights of the layers they map to
-    return loop.passes > 1 ? loop.n_phys : n_layer_all;
+    // the layers holding weights: a cache slot repeats one of them, and a model without a loop has one per slot
+    return loop.n_phys;
 }
 
 uint32_t llama_hparams::n_layer_stored() const {
@@ -407,9 +407,13 @@ void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, ui
     loop.passes     = passes;
     loop.n_stored   = n_phys; // the extra passes share the layers the file already stored
 
+    for (uint32_t il = 0; il < n_phys; ++il) {
+        loop.slot_phys[il] = il;
+    }
+
     // an extra slot repeats a stored layer, so it takes that layer's layout
     for (uint32_t il = n_phys; il < n_slot; ++il) {
-        const uint32_t p = layer_phys(il);
+        const uint32_t p = loop.slot_phys[il] = core_start + (il - n_phys) % (core_end - core_start);
 
         n_head_arr[il]        = n_head_arr[p];
         n_head_kv_arr[il]     = n_head_kv_arr[p];
@@ -423,25 +427,80 @@ void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, ui
     n_layer_all = n_slot;
 }
 
-void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes) {
-    if (passes < 1 || n_phys < 1 || (uint64_t) n_phys * passes != n_layer()) {
-        throw std::runtime_error(format("the file stores %u cache slots, which is not %u passes over %u layers", n_layer(), passes, n_phys));
+void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes, const uint32_t * cycle, uint32_t n_cycle) {
+    // the visit map covers the effective layers, nextn layers have no place in a loop
+    if (n_layer_nextn) {
+        throw std::runtime_error("a looped model cannot have nextn layers");
+    }
+
+    if (cycle == nullptr) {
+        n_cycle = n_phys;
+    }
+
+    const uint32_t n_slot = n_layer();
+
+    // loop metadata is attacker-controlled, bound it before any arithmetic or indexing
+    if (n_phys < 1 || passes < 1 || (uint64_t) n_cycle * passes != n_slot) {
+        throw std::runtime_error(format("the file describes %u cache slots, which is not %u passes over %u layers",
+                n_slot, passes, n_cycle));
+    }
+
+    std::bitset<LLAMA_MAX_LAYERS> runs;
+
+    for (uint32_t i = 0; i < n_cycle; ++i) {
+        const uint32_t layer = cycle ? cycle[i] : i; // every pass runs the stored layers in order
+
+        for (uint32_t p = 0; p < passes; ++p) {
+            const uint32_t slot = p * n_cycle + i;
+
+            if (layer >= n_phys) {
+                throw std::runtime_error(format("cache slot %u runs layer %u, but the file stores %u layers",
+                        slot, layer, n_phys));
+            }
+            if (layer > slot) {
+                // a cache slot shares the tensors of a layer that was stored before it
+                throw std::runtime_error(format("cache slot %u runs layer %u, which it precedes", slot, layer));
+            }
+
+            loop.slot_phys[slot] = layer;
+            runs.set(layer);
+        }
+    }
+
+    // a stored layer that no cache slot runs has weights nothing reads
+    if (runs.count() != n_phys) {
+        throw std::runtime_error(format("the loop runs %zu of the %u layers the file stores", runs.count(), n_phys));
+    }
+
+    // the file describes every cache slot, so a slot that shares a layer's weights has to describe that layer
+    for (uint32_t il = 0; il < n_slot; ++il) {
+        const uint32_t p = loop.slot_phys[il];
+
+        if (n_head_arr[il] != n_head_arr[p] || n_head_kv_arr[il] != n_head_kv_arr[p] ||
+                n_ff_arr[il] != n_ff_arr[p] || n_ff_exp_arr[il] != n_ff_exp_arr[p] ||
+                n_expert_used_arr[il] != n_expert_used_arr[p]) {
+            throw std::runtime_error(format("cache slot %u does not repeat the layout of layer %u", il, p));
+        }
     }
 
     loop.n_phys     = n_phys;
     loop.core_start = 0;
     loop.core_end   = n_phys;
     loop.passes     = passes;
-    loop.n_stored   = n_layer(); // the file stores a set of layers per pass
+    loop.n_stored   = n_layer(); // the file describes a set of layers per pass
 }
 
 void llama_hparams::default_loop_geometry() {
     if (loop.n_phys == 0) {
-        loop.n_phys     = n_layer();
+        loop.n_phys     = n_layer_all;
         loop.core_start = 0;
-        loop.core_end   = n_layer();
+        loop.core_end   = n_layer_all;
         loop.passes     = 1;
-        loop.n_stored   = n_layer();
+        loop.n_stored   = n_layer_all;
+
+        for (uint32_t il = 0; il < n_layer_all; ++il) {
+            loop.slot_phys[il] = il;
+        }
     }
 }
 
