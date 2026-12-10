@@ -1,7 +1,5 @@
 #include "models.h"
 
-#include <cinttypes>
-
 // HRM-Text: alternating low/high transformer stacks over the same token stream.
 // Reference: HrmTextModel in transformers, DFM Mimir 1B.
 
@@ -16,20 +14,27 @@ void llama_model_hrm_text::load_arch_hparams(llama_model_loader & ml) {
     // prefix-LM prefill is not implemented (causal attention only); kept for round-trip
     ml.get_key(LLM_KV_HRM_PREFIX_LM, hparams.hrm_prefix_lm, false);
 
-    GGML_ASSERT(hparams.n_hrm_layers_per_stack > 0);
-    GGML_ASSERT(hparams.n_hrm_h_cycles > 0);
-    GGML_ASSERT(hparams.n_hrm_l_cycles > 0);
+    // the blocks are the cache slots. an h cycle runs the low stack n_hrm_l_cycles times and the high stack
+    // once, and the file stores both stacks once: the low stack in the blocks it starts with, the high stack
+    // in the blocks after them
+    const uint64_t n_stack = hparams.n_hrm_layers_per_stack;
+    const uint64_t n_cycle = n_stack * (hparams.n_hrm_l_cycles + 1);
 
-    // the GGUF block count is the expanded cache-slot count
-    // 64-bit: a 32-bit product can wrap and match n_layer(), then load_arch_tensors() indexes past model.layers
-    const uint64_t n_slot = (uint64_t) hparams.n_hrm_layers_per_stack * hparams.n_hrm_h_cycles * (hparams.n_hrm_l_cycles + 1);
-    if (hparams.n_hrm_layers_per_stack >= hparams.n_layer() || hparams.n_hrm_h_cycles > LLAMA_MAX_LAYERS/2 || hparams.n_hrm_l_cycles >= LLAMA_MAX_LAYERS || n_slot != hparams.n_layer()) {
-        throw std::runtime_error(format(
-            "hrm: cache-slot count %" PRIu64 " (layers_per_stack %u, h_cycles %u, l_cycles %u) "
-            "does not match block_count %u",
-            n_slot, hparams.n_hrm_layers_per_stack, hparams.n_hrm_h_cycles,
-            hparams.n_hrm_l_cycles, hparams.n_layer()));
+    // the metadata comes from the file, so bound the cycle before filling the array
+    if (n_cycle > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("hrm: one h cycle needs %zu cache slots, the maximum is %d",
+                (size_t) n_cycle, LLAMA_MAX_LAYERS));
     }
+
+    std::array<uint32_t, LLAMA_MAX_LAYERS> cycle;
+    for (uint32_t l = 0; l <= hparams.n_hrm_l_cycles; ++l) {
+        const uint32_t stack = l == hparams.n_hrm_l_cycles ? n_stack : 0;
+        for (uint32_t i = 0; i < n_stack; ++i) {
+            cycle[l * n_stack + i] = stack + i;
+        }
+    }
+
+    hparams.set_loop_slots(2 * n_stack, hparams.n_hrm_h_cycles, cycle.data(), n_cycle);
 
     switch (hparams.n_embd) {
         case 1536:
@@ -54,43 +59,21 @@ void llama_model_hrm_text::load_arch_tensors(llama_model_loader &) {
 
     hrm_z_l_init = create_tensor(tn(LLM_TENSOR_HRM_Z_L_INIT, 0), { n_embd }, 0);
 
-    const int lps = hparams.n_hrm_layers_per_stack;
+    // the blocks hold the two stacks: the low stack in the blocks the file starts with, the high stack in the
+    // blocks after them. the cache slots that run a stack again are given its tensors when the layers are shared
+    for (uint32_t bid = 0; bid < hparams.loop.n_phys; ++bid) {
+        auto & layer = layers[bid];
 
-    // blocks [0, lps) hold the low stack, blocks [lps, 2*lps) hold the high stack.
-    // the first low and high passes create the layers; later passes alias them.
-    const int l_first = 0;
-    const int h_first = hparams.n_hrm_l_cycles * lps;
+        create_tensor_qkv(layer, bid, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
 
-    for (int h = 0; h < (int) hparams.n_hrm_h_cycles; ++h) {
-        for (int l = 0; l < (int) hparams.n_hrm_l_cycles + 1; ++l) {
-            const int slot_base = (h * (hparams.n_hrm_l_cycles + 1) + l) * lps;
-            const int blk_base  = l == (int) hparams.n_hrm_l_cycles ? lps : 0;
+        // sigmoid attention gate, applied to the attention output before o_proj
+        layer.wqkv_gate =
+            create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", bid), { n_embd, n_embd_head_k * n_head }, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", bid), { n_embd_head_k * n_head, n_embd }, 0);
 
-            if (h > 0 || (l > 0 && l < (int) hparams.n_hrm_l_cycles)) {
-                // alias pass: these cache slots hold the same layers as the first passes
-                const int src_base = l == (int) hparams.n_hrm_l_cycles ? h_first : l_first;
-                for (int il = 0; il < lps; ++il) {
-                    layers[slot_base + il] = layers[src_base + il];
-                }
-                continue;
-            }
-
-            for (int il = 0; il < lps; ++il) {
-                auto &    layer = layers[slot_base + il];
-                const int bid   = blk_base + il;
-
-                create_tensor_qkv(layer, bid, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
-
-                // sigmoid attention gate, applied to the attention output before o_proj
-                layer.wqkv_gate =
-                    create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", bid), { n_embd, n_embd_head_k * n_head }, 0);
-                layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", bid), { n_embd_head_k * n_head, n_embd }, 0);
-
-                layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", bid), { n_embd, n_ff }, 0);
-                layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", bid), { n_ff, n_embd }, 0);
-                layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", bid), { n_embd, n_ff }, 0);
-            }
-        }
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", bid), { n_embd, n_ff }, 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", bid), { n_ff, n_embd }, 0);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", bid), { n_embd, n_ff }, 0);
     }
 }
 
@@ -189,16 +172,22 @@ llama_model_hrm_text::graph::graph(const llm_graph_params & params) :
     ggml_tensor * zL = model.hrm_z_l_init;
 
     for (uint32_t h = 0; h < model.hparams.n_hrm_h_cycles; ++h) {
-        for (uint32_t l = 0; l < model.hparams.n_hrm_l_cycles; ++l) {
+        for (uint32_t l = 0; l <= model.hparams.n_hrm_l_cycles; ++l) {
             const int slot_base = (h * (model.hparams.n_hrm_l_cycles + 1) + l) * model.hparams.n_hrm_layers_per_stack;
+            const bool high      = l == model.hparams.n_hrm_l_cycles;
 
-            zL = build_stack(inp_attn, inp_pos, ggml_add(ctx0, zH, zL), slot_base);
+            // the visit map says which stack a cache slot runs, the arch says what that stack feeds back into
+            const int n_stack = model.hparams.n_hrm_layers_per_stack;
+            GGML_ASSERT((model.hparams.layer_phys(slot_base) >= n_stack) == high);
+
+            ggml_tensor * out = build_stack(inp_attn, inp_pos, ggml_add(ctx0, zH, zL), slot_base);
+
+            if (high) {
+                zH = out;
+            } else {
+                zL = out;
+            }
         }
-
-        const int slot_base = (h * (model.hparams.n_hrm_l_cycles + 1) + model.hparams.n_hrm_l_cycles) *
-                              model.hparams.n_hrm_layers_per_stack;
-
-        zH = build_stack(inp_attn, inp_pos, ggml_add(ctx0, zH, zL), slot_base);
     }
 
     cur = zH;
