@@ -4,21 +4,55 @@
 
 #include <cstdio>
 #include <functional>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+// every per-layer property that decides what a cache slot runs. the list mirrors
+// llama_hparams::match_loop_slot_layouts: a property missing here is a property nothing checks, a property
+// missing there is a slot running weights it cannot run
+template <typename H, typename F>
+static void each_slot_layout(H & h, F && f) {
+    f("head count",                 h.n_head_arr);
+    f("kv head count",              h.n_head_kv_arr);
+    f("feed-forward size",          h.n_ff_arr);
+    f("expert feed-forward size",   h.n_ff_exp_arr);
+    f("experts used",               h.n_expert_used_arr);
+    f("rope pattern",               h.rope_pattern);
+    f("sliding window",             h.is_swa_impl);
+    f("recurrent layer",            h.is_recr_impl);
+    f("full indexer",               h.is_indexer_full_impl);
+    f("PLE layer",                  h.is_ple_impl);
+    f("compress ratio",             h.dsv4_compress_ratios);
+    f("deepstack mapping",          h.deepstack_mapping_arr);
+    f("xielu alpha n",              h.xielu_alpha_n);
+    f("xielu alpha p",              h.xielu_alpha_p);
+    f("xielu beta",                 h.xielu_beta);
+    f("xielu eps",                  h.xielu_eps);
+    f("swiglu clamp",               h.swiglu_clamp);
+    f("swiglu clamp expert",        h.swiglu_clamp_exp);
+    f("swiglu clamp shared expert", h.swiglu_clamp_shexp);
+}
 
 static llama_hparams make_hparams(uint32_t n_layer) {
     llama_hparams h;
 
     h.n_layer_all = n_layer;
 
-    for (uint32_t il = 0; il < n_layer; ++il) {
-        h.n_head_kv_arr[il]        = il + 1;  // unique per layer, so a wrong copy is visible
-        h.n_ff_arr[il]             = 1000 + il;
-        h.is_swa_impl[il]          = il % 2 == 0;
-        h.is_recr_impl[il]         = il % 3 == 0;
-    }
+    std::iota(h.kv_source_impl.begin(), h.kv_source_impl.end(), 0); // as load_hparams leaves it
+
+    // a value unique to each layer, so a layout that was not repeated is visible
+    each_slot_layout(h, [&] (const char *, auto & a) {
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if constexpr (std::is_scalar_v<std::decay_t<decltype(a[il])>>) {
+                a[il] = il + 1;
+            } else {
+                a[il] = il % 2 == 0; // the PLE layers
+            }
+        }
+    });
 
     h.default_loop_geometry();
 
@@ -31,10 +65,7 @@ static void repeat_layout(llama_hparams & h, const std::vector<int> & expect_phy
     for (uint32_t il = 0; il < h.n_layer_all; ++il) {
         const uint32_t p = expect_phys[il];
 
-        h.n_head_kv_arr[il]        = h.n_head_kv_arr[p];
-        h.n_ff_arr[il]             = h.n_ff_arr[p];
-        h.is_swa_impl[il]          = h.is_swa_impl[p];
-        h.is_recr_impl[il]         = h.is_recr_impl[p];
+        each_slot_layout(h, [&] (const char *, auto & a) { a[il] = a[p]; });
     }
 }
 
@@ -50,13 +81,16 @@ static void test_expand(const llama_hparams & h, const std::vector<int> & expect
         if (h.layer_phys(il) != expect_phys[il]) {
             throw std::runtime_error("slot " + std::to_string(il) + " runs layer " + std::to_string(h.layer_phys(il)) + ", expected " + std::to_string(expect_phys[il]));
         }
-
-        // a slot takes the layout of the layer it repeats
-        if (h.n_head_kv(il) != h.n_head_kv_arr[expect_phys[il]] || h.n_ff(il) != h.n_ff_arr[expect_phys[il]] ||
-            h.is_swa(il) != h.is_swa_impl[expect_phys[il]] || h.is_recr(il) != h.is_recr_impl[expect_phys[il]]) {
-            throw std::runtime_error("slot " + std::to_string(il) + " does not repeat the layout of layer " + std::to_string(expect_phys[il]));
-        }
     }
+
+    // every slot runs the layout of the layer whose weights it shares
+    each_slot_layout(h, [&] (const char * what, const auto & a) {
+        for (uint32_t il = 0; il < n_slot; ++il) {
+            if (a[il] != a[expect_phys[il]]) {
+                throw std::runtime_error("slot " + std::to_string(il) + " does not repeat the " + what + " of layer " + std::to_string(expect_phys[il]));
+            }
+        }
+    });
 }
 
 static void expect_error(const char * what, const std::function<void()> & fn) {
@@ -274,15 +308,35 @@ int main() {
     expect_error("a pass over an unstored layer",    two_passes(beyond, 4));
     expect_error("stored layers no pass runs",       two_passes(unused, 4));
 
-    {
-        // a slot sharing a layer's weights cannot describe a different shape
-        std::vector<uint32_t> pattern = { 0, 1 };
-        expect_error("a slot that does not repeat its layer", [&] {
+    // a slot sharing a layer's weights cannot describe a different shape, in any part of the layout
+    const auto break_slot = [] (const std::function<void (llama_hparams &)> & break_field) {
+        return [&] {
             llama_hparams h = make_hparams(4);
-            h.n_ff_arr[3] = 999;
-            h.set_loop_slots(2, 2, pattern.data(), pattern.size());
-        });
-    }
+            repeat_layout(h, { 0, 1, 0, 1 });
+
+            break_field(h); // slot 3 repeats layer 1
+
+            h.set_loop_slots(2, 2);
+        };
+    };
+
+    expect_error("a slot that does not repeat the shape",     break_slot([] (llama_hparams & h) { h.n_ff_arr[3]        = 999; }));
+    expect_error("a slot that does not repeat the rope",      break_slot([] (llama_hparams & h) { h.rope_pattern[3]    = 0;   }));
+    expect_error("a slot that is not the same PLE layer",     break_slot([] (llama_hparams & h) { h.is_ple_impl.set(3);      }));
+    expect_error("a slot that does not repeat the pooling",   break_slot([] (llama_hparams & h) { h.swiglu_clamp[3]    = 1;   }));
+
+    // the cache of a repeated layer belongs to the slot that runs it, or every pass reads one pass's cache
+    expect_error("a repeated layer reading another layer's cache", [] {
+        llama_hparams h = make_hparams(4);
+        h.kv_source_impl[1] = 0;
+        h.expand_loop_slots(0, 2, 2);
+    });
+    expect_error("a cache slot reading another layer's cache", [] {
+        llama_hparams h = make_hparams(4);
+        repeat_layout(h, { 0, 1, 0, 1 });
+        h.kv_source_impl[3] = 0; // slot 3 repeats layer 1, but would read layer 0's cache
+        h.set_loop_slots(2, 2);
+    });
 
     return 0;
 }

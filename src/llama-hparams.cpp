@@ -389,6 +389,59 @@ uint32_t llama_hparams::n_layer_stored() const {
     return loop.n_stored;
 }
 
+template <typename Field>
+static void match_slot_layout_field(const char * what, Field & field, uint32_t il, uint32_t p, bool described) {
+    if (field[il] == field[p]) {
+        return;
+    }
+
+    if (described) {
+        throw std::runtime_error(format("cache slot %u does not repeat the %s of layer %u", il, what, p));
+    }
+
+    field[il] = field[p];
+}
+
+void llama_hparams::match_loop_slot_layouts() {
+    for (uint32_t il = 0; il < n_layer_all; ++il) {
+        const uint32_t p = loop.slot_phys[il];
+
+        if (p == il) {
+            continue;
+        }
+
+        // the cache a slot writes belongs to that slot: a repeated layer sharing the cache of another layer
+        // would run every pass against the state of one pass
+        if (kv_source_impl[il] != il || kv_source_impl[p] != p) {
+            throw std::runtime_error(format("cache slot %u repeats layer %u, which cannot share another layer's cache", il, p));
+        }
+
+        // a slot at or past the layers the file describes was added by the loop, and the file says nothing of
+        // its own about it
+        const bool described = il < loop.n_stored;
+
+        match_slot_layout_field("head count",                 n_head_arr,            il, p, described);
+        match_slot_layout_field("kv head count",              n_head_kv_arr,         il, p, described);
+        match_slot_layout_field("feed-forward size",          n_ff_arr,              il, p, described);
+        match_slot_layout_field("expert feed-forward size",   n_ff_exp_arr,          il, p, described);
+        match_slot_layout_field("experts used",               n_expert_used_arr,     il, p, described);
+        match_slot_layout_field("rope pattern",               rope_pattern,          il, p, described);
+        match_slot_layout_field("sliding window",             is_swa_impl,           il, p, described);
+        match_slot_layout_field("recurrent layer",            is_recr_impl,          il, p, described);
+        match_slot_layout_field("full indexer",               is_indexer_full_impl,  il, p, described);
+        match_slot_layout_field("PLE layer",                  is_ple_impl,           il, p, described);
+        match_slot_layout_field("compress ratio",             dsv4_compress_ratios,  il, p, described);
+        match_slot_layout_field("deepstack mapping",          deepstack_mapping_arr, il, p, described);
+        match_slot_layout_field("xielu alpha n",              xielu_alpha_n,         il, p, described);
+        match_slot_layout_field("xielu alpha p",              xielu_alpha_p,         il, p, described);
+        match_slot_layout_field("xielu beta",                 xielu_beta,            il, p, described);
+        match_slot_layout_field("xielu eps",                  xielu_eps,             il, p, described);
+        match_slot_layout_field("swiglu clamp",               swiglu_clamp,          il, p, described);
+        match_slot_layout_field("swiglu clamp expert",        swiglu_clamp_exp,      il, p, described);
+        match_slot_layout_field("swiglu clamp shared expert", swiglu_clamp_shexp,    il, p, described);
+    }
+}
+
 void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes) {
     const uint32_t n_phys = n_layer(); // the layers the passes share; the nextn layers are not part of the loop
 
@@ -416,19 +469,12 @@ void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, ui
 
     // an extra slot repeats a stored layer, so it takes that layer's layout
     for (uint32_t i = 0; i < n_extra; ++i) {
-        const uint32_t il = n_layer_all + i;
-        const uint32_t p  = loop.slot_phys[il] = core_start + i % (core_end - core_start);
-
-        n_head_arr[il]        = n_head_arr[p];
-        n_head_kv_arr[il]     = n_head_kv_arr[p];
-        n_ff_arr[il]          = n_ff_arr[p];
-        n_ff_exp_arr[il]      = n_ff_exp_arr[p];
-        n_expert_used_arr[il] = n_expert_used_arr[p];
-        is_swa_impl[il]       = is_swa_impl[p];
-        is_recr_impl[il]      = is_recr_impl[p];
+        loop.slot_phys[n_layer_all + i] = core_start + i % (core_end - core_start);
     }
 
     n_layer_all += n_extra;
+
+    match_loop_slot_layouts();
 }
 
 void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes, const uint32_t * cycle, uint32_t n_cycle) {
@@ -471,17 +517,6 @@ void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes, const uint3
         throw std::runtime_error(format("the loop runs %zu of the %u layers the file stores", runs.count(), n_phys));
     }
 
-    // the file describes every cache slot, so a slot that shares a layer's weights has to describe that layer
-    for (uint32_t il = 0; il < n_slot; ++il) {
-        const uint32_t p = loop.slot_phys[il];
-
-        if (n_head_arr[il] != n_head_arr[p] || n_head_kv_arr[il] != n_head_kv_arr[p] ||
-                n_ff_arr[il] != n_ff_arr[p] || n_ff_exp_arr[il] != n_ff_exp_arr[p] ||
-                n_expert_used_arr[il] != n_expert_used_arr[p]) {
-            throw std::runtime_error(format("cache slot %u does not repeat the layout of layer %u", il, p));
-        }
-    }
-
     for (uint32_t il = n_slot; il < n_layer_all; ++il) {
         loop.slot_phys[il] = il;
     }
@@ -491,6 +526,9 @@ void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes, const uint3
     loop.core_end   = n_phys;
     loop.passes     = passes;
     loop.n_stored   = n_layer_all; // the file describes a set of layers per pass, nextn layers included
+
+    // the file describes every cache slot, so a slot that shares a layer's weights has to describe that layout
+    match_loop_slot_layouts();
 }
 
 void llama_hparams::default_loop_geometry() {

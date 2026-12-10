@@ -595,6 +595,11 @@ struct llama_hparams {
     // cycle lists the stored layer of each slot of one pass in the order the pass runs them
     void set_loop_slots(uint32_t n_phys, uint32_t passes, const uint32_t * cycle = nullptr, uint32_t n_cycle = 0);
 
+    // make every cache slot run the layout of the stored layer whose weights it runs. a slot the file describes
+    // has to describe that layout, a slot the loop added takes it. one list, so a per-layer property cannot be
+    // honoured by one dialect and missed by the other
+    void match_loop_slot_layouts();
+
     // a model without a loop visits each stored layer once
     void default_loop_geometry();
 
