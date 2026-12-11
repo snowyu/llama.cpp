@@ -376,6 +376,10 @@ struct cmd_params {
     bool                             no_warmup;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
+    // a model is more than the one file a bench names: it can be spread over shards, and a looped model needs a
+    // shard for the weights that carry its passes, and keys to say what loop to run them in
+    std::vector<std::string>         shard;
+    std::vector<std::string>         override_kv;
 };
 
 static const cmd_params cmd_params_defaults = {
@@ -422,6 +426,8 @@ static const cmd_params cmd_params_defaults = {
     /* no_warmup            */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
+    /* shard                */ {},
+    /* override_kv          */ {},
 };
 
 static void print_usage(int /* argc */, char ** argv) {
@@ -448,6 +454,13 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("\n");
     printf("test parameters:\n");
     printf("  -m, --model <filename>                            (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
+    printf("  --shard, --ple <filename>                         extra GGUF shards for the model, comma separated; a carried\n");
+    printf("                                                    loop keeps the weights of its carry in a shard\n");
+    printf("                                                    (default: unused)\n");
+    printf("  --override-kv KEY=TYPE:VALUE,...                   override model metadata, e.g.\n");
+    printf("                                                    qwen4exp.loop.start=int:12,qwen4exp.loop.count=int:3;\n");
+    printf("                                                    types: int, float, bool, str\n");
+    printf("                                                    (default: unused)\n");
     printf("  -hf, -hfr, --hf-repo <user>/<model>[:quant]       Hugging Face model repository; quant is optional, case-insensitive\n");
     printf("                                                    default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.\n");
     printf("                                                    example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M\n");
@@ -535,6 +548,20 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
                 params.model.insert(params.model.end(), p.begin(), p.end());
+            } else if (arg == "--shard" || arg == "--ple") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                params.shard.insert(params.shard.end(), p.begin(), p.end());
+            } else if (arg == "--override-kv") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                params.override_kv.insert(params.override_kv.end(), p.begin(), p.end());
             } else if (arg == "-hf" || arg == "-hfr" || arg == "--hf-repo") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -2243,6 +2270,18 @@ int llama_bench(int argc, char ** argv) {
 
     cmd_params params = parse_cmd_params(argc, argv);
 
+    // the keys a run gives the model, in the shape the loader reads them: the list is ended by an empty key
+    std::vector<llama_model_kv_override> kv_overrides;
+    for (const auto & kv : params.override_kv) {
+        if (!string_parse_kv_override(kv.c_str(), kv_overrides)) {
+            fprintf(stderr, "%s: error: invalid KV override: %s\n", __func__, kv.c_str());
+            return 1;
+        }
+    }
+    if (!kv_overrides.empty()) {
+        kv_overrides.emplace_back();
+    }
+
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
         fprintf(stderr, "%s: error: CPU backend is not loaded\n", __func__);
@@ -2297,6 +2336,11 @@ int llama_bench(int argc, char ** argv) {
         auto mparams = inst.to_llama_mparams();
         auto cparams = inst.to_llama_cparams();
 
+        // a model is the file the bench names plus the shards it names: a carried loop keeps the weights that
+        // carry its passes in a shard of their own
+        std::vector<std::string> paths(params.shard);
+        paths.insert(paths.begin(), inst.model);
+
         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
 
@@ -2323,7 +2367,7 @@ int llama_bench(int argc, char ** argv) {
             uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
             cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
 
-            common_fit_params({ inst.model }, &mparams, &cparams,
+            common_fit_params(paths, &mparams, &cparams,
                 fit_tensor_split.data(),
                 fit_overrides.data(),
                 margins.data(),
@@ -2338,7 +2382,13 @@ int llama_bench(int argc, char ** argv) {
                 llama_model_free(lmodel);
             }
 
-            lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            std::vector<const char *> cpaths;
+            for (const auto & path : paths) {
+                cpaths.push_back(path.c_str());
+            }
+            mparams.kv_overrides = kv_overrides.empty() ? nullptr : kv_overrides.data();
+
+            lmodel = llama_model_load_from_splits(cpaths.data(), cpaths.size(), mparams);
             if (lmodel == NULL) {
                 fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, inst.model.c_str());
                 return 1;
