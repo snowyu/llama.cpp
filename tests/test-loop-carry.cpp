@@ -5,11 +5,12 @@
 //   Loop4-HC-v3.0-Qwen4-35B-A3B/loop4hc/modules.py   (DepthAttnResWorkspaceEntry, DepthAttnResCrossPassMixer)
 //   loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors (workspace_entry.*, cross_pass_mixers.*)
 //
-// Tensors are laid out the way a GGUF stores them (torch dimensions reversed). The per-stream q/k
-// projections are folded into one block-diagonal matrix so a plain ggml_mul_mat does the per-stream
-// einsum. Pass / remaining-pass conditioning is resolved by views at graph build time, because a slot's
-// pass index comes from the loop geometry; the adapter clamps out-of-range indices, which is what lets one
-// file serve several pass counts.
+// Tensors are laid out the way a GGUF stores them (torch dimensions reversed). The graph reads the per-stream
+// q/k projections one stream at a time, out of views of a {[width], [query], [streams]} tensor; the reference
+// reads the same weights folded into one block-diagonal matrix and does the einsum at once. Both agreeing is
+// what says the views land on the right stream. Pass / remaining-pass conditioning is resolved by views at graph
+// build time, because a slot's pass index comes from the loop geometry; the adapter clamps out-of-range indices,
+// which is what lets one file serve several pass counts.
 //
 // Checked:
 //   1. every stage of the carry (query, keys, logits, softmax, blend, mixer, gates) matches a direct
@@ -68,8 +69,9 @@ struct rng {
 // ------------------------------------------------------------------ parameters
 
 struct params {
-    std::vector<float> q_proj, k_proj;                // {S, HC*QDIM}  block-diagonal fold of torch [HC, HID, QDIM]
-    std::vector<float> q_pass, q_rem;                 // {HC*QDIM, MEP}
+    std::vector<float> q_proj, k_proj;                // {HID, QDIM, HC} one projection per stream, as a GGUF stores them
+    std::vector<float> q_fold, k_fold;                // {S, HC*QDIM}   the same weights folded block-diagonal, what the reference reads
+    std::vector<float> q_pass, q_rem;                 // {QDIM, HC, MEP}
     std::vector<float> anchor_bias, self_bias;        // {HC}
     std::vector<float> slot_bias;                     // {HC, MEP}
     std::vector<float> w_ns, w_na, w_mix;             // {HID, HC}
@@ -79,7 +81,7 @@ struct params {
     std::vector<float> g_mix_b, g_mix_p, g_mix_r;
     std::vector<float> g_state_b, g_state_p, g_state_r;
     std::vector<float> gamma_b, gamma_p, gamma_r;
-    std::vector<float> ones_hid, ones_qdim, ones;
+    std::vector<float> ones;
 
     ggml_tensor *L_q_proj, *L_k_proj, *L_q_pass, *L_q_rem;
     ggml_tensor *L_anchor_bias, *L_self_bias, *L_slot_bias;
@@ -89,7 +91,7 @@ struct params {
     ggml_tensor *L_g_mix_b, *L_g_mix_p, *L_g_mix_r;
     ggml_tensor *L_g_state_b, *L_g_state_p, *L_g_state_r;
     ggml_tensor *L_gamma_b, *L_gamma_p, *L_gamma_r;
-    ggml_tensor *L_ones_hid, *L_ones_qdim, *L_ones, *L_eps;
+    ggml_tensor *L_ones;
 
     void init(gate_mode mode) {
         rng  r;
@@ -100,13 +102,19 @@ struct params {
             }
         };
 
-        q_proj.assign((size_t) S * HC * QDIM, 0.0f);
-        k_proj.assign((size_t) S * HC * QDIM, 0.0f);
+        rnd(q_proj, (size_t) HID * QDIM * HC, 1.0f / sqrtf((float) HID));
+        rnd(k_proj, (size_t) HID * QDIM * HC, 1.0f / sqrtf((float) HID));
+
+        // the reference does the per-stream einsum with one block-diagonal matrix: the same weights in another
+        // layout, so its agreeing with a graph that reads one stream at a time says the views pick the right one
+        q_fold.assign((size_t) S * HC * QDIM, 0.0f);
+        k_fold.assign((size_t) S * HC * QDIM, 0.0f);
         for (int h = 0; h < HC; ++h) {
-            for (int d = 0; d < HID; ++d) {
-                for (int e = 0; e < QDIM; ++e) {
-                    q_proj[(size_t) (h * QDIM + e) * S + h * HID + d] = r.next() / sqrtf((float) HID);
-                    k_proj[(size_t) (h * QDIM + e) * S + h * HID + d] = r.next() / sqrtf((float) HID);
+            for (int e = 0; e < QDIM; ++e) {
+                for (int d = 0; d < HID; ++d) {
+                    const size_t per = (size_t) d + (size_t) e * HID + (size_t) h * HID * QDIM;
+                    q_fold[(size_t) (h * QDIM + e) * S + h * HID + d] = q_proj[per];
+                    k_fold[(size_t) (h * QDIM + e) * S + h * HID + d] = k_proj[per];
                 }
             }
         }
@@ -148,8 +156,6 @@ struct params {
                 std::fill(v->begin(), v->end(), 0.0f);
             }
         }
-        ones_hid.assign(HID, 1.0f);
-        ones_qdim.assign(QDIM, 1.0f);
         ones.assign((size_t) HID * HC, 1.0f);
     }
 
@@ -172,13 +178,13 @@ struct params {
     }
 
     void create(ggml_context * ctx) {
-        L_q_proj      = leaf2(ctx, "carry.q_proj_folded", S, HC * QDIM);
-        L_k_proj      = leaf2(ctx, "carry.k_proj_folded", S, HC * QDIM);
-        L_q_pass      = leaf2(ctx, "carry.q_pass_emb", HC * QDIM, MEP);
-        L_q_rem       = leaf2(ctx, "carry.q_rem_emb", HC * QDIM, MEP);
-        L_anchor_bias = leaf1(ctx, "workspace_entry.anchor_logit_bias", HC);
-        L_self_bias   = leaf1(ctx, "cross_pass_mixers.self_logit_bias", HC);
-        L_slot_bias   = leaf2(ctx, "carry.slot_bias", HC, MEP);
+        L_q_proj      = leaf3(ctx, "blk.12.loop_entry_q_proj", HID, QDIM, HC);
+        L_k_proj      = leaf3(ctx, "blk.12.loop_entry_k_proj", HID, QDIM, HC);
+        L_q_pass      = leaf3(ctx, "blk.12.loop_entry_q_pass_emb", QDIM, HC, MEP);
+        L_q_rem       = leaf3(ctx, "blk.12.loop_entry_q_rem_emb", QDIM, HC, MEP);
+        L_anchor_bias = leaf1(ctx, "blk.12.loop_entry_anchor_logit_bias", HC);
+        L_self_bias   = leaf1(ctx, "blk.15.loop_self_logit_bias", HC);
+        L_slot_bias   = leaf2(ctx, "blk.15.loop_slot_bias", HC, MEP);
         L_w_ns        = leaf2(ctx, "workspace_entry.norm_s.weight", HID, HC);
         L_w_na        = leaf2(ctx, "workspace_entry.norm_a.weight", HID, HC);
         L_w_mix       = leaf2(ctx, "cross_pass_mixers.norm.weight", HID, HC);
@@ -198,10 +204,7 @@ struct params {
         L_gamma_b     = leaf2(ctx, "cross_pass_mixers.gamma_base", HID, HC);
         L_gamma_p     = leaf3(ctx, "cross_pass_mixers.gamma_pass", HID, HC, MEP);
         L_gamma_r     = leaf3(ctx, "cross_pass_mixers.gamma_rem", HID, HC, MEP);
-        L_ones_hid    = leaf1(ctx, "carry.ones_hid", HID);
-        L_ones_qdim   = leaf1(ctx, "carry.ones_qdim", QDIM);
         L_ones        = leaf2(ctx, "carry.ones", HID, HC);
-        L_eps         = leaf1(ctx, "carry.eps", 1);
     }
 
     std::vector<std::pair<ggml_tensor *, const std::vector<float> *>> uploads() {
@@ -232,8 +235,6 @@ struct params {
             { L_gamma_b,     &gamma_b    },
             { L_gamma_p,     &gamma_p    },
             { L_gamma_r,     &gamma_r    },
-            { L_ones_hid,    &ones_hid   },
-            { L_ones_qdim,   &ones_qdim  },
             { L_ones,        &ones       },
         };
     }
@@ -301,7 +302,7 @@ static std::vector<float> proj_ref(const std::vector<float> & W, const std::vect
 }
 
 static std::vector<float> q_ref(const params & p, const std::vector<float> & from, int pi, int ri) {
-    std::vector<float> q = proj_ref(p.q_proj, rmsnorm_ref(from));
+    std::vector<float> q = proj_ref(p.q_fold, rmsnorm_ref(from));
     for (int t = 0; t < NT; ++t) {
         for (int h = 0; h < HC; ++h) {
             for (int e = 0; e < QDIM; ++e) {
@@ -327,7 +328,7 @@ static std::vector<float> logits_ref(const params &                          p,
 
     std::vector<float> logits((size_t) K * HC * NT, 0.0f);
     for (int k = 0; k < K; ++k) {
-        const std::vector<float> kv = proj_ref(p.k_proj, rmsnorm_ref(cands[k]));
+        const std::vector<float> kv = proj_ref(p.k_fold, rmsnorm_ref(cands[k]));
         for (int t = 0; t < NT; ++t) {
             for (int h = 0; h < HC; ++h) {
                 float s = 0.0f;
@@ -335,12 +336,34 @@ static std::vector<float> logits_ref(const params &                          p,
                     const size_t at = (size_t) e + h * QDIM + (size_t) t * HC * QDIM;
                     s += q[at] * kv[at];
                 }
-                const float bias = k == 0 ? bias_first[h] : p.slot_bias[(size_t) h + clamp_slot(k, MEP) * HC];
+                const float bias = k == 0 ? bias_first[h] : p.slot_bias[(size_t) h + clamp_slot(k - 1, MEP) * HC];
                 logits[(size_t) k + h * K + (size_t) t * K * HC] = s / sqrtf((float) QDIM) + bias;
             }
         }
     }
     return logits;
+}
+
+// the rows [o0, o0+QDIM) of a {HC*QDIM, NT} projection, in the {QDIM, NT} order one stream's matmul writes
+static std::vector<float> proj_stream(const std::vector<float> & m, int o0) {
+    std::vector<float> out((size_t) QDIM * NT);
+    for (int t = 0; t < NT; ++t) {
+        for (int e = 0; e < QDIM; ++e) {
+            out[(size_t) e + (size_t) t * QDIM] = m[(size_t) (o0 + e) + (size_t) t * HC * QDIM];
+        }
+    }
+    return out;
+}
+
+// one stream's share of a {K, HC, NT} softmax, in the {K, NT} order that stream's softmax is built in
+static std::vector<float> alpha_stream(const std::vector<float> & alpha, int K, int h) {
+    std::vector<float> out((size_t) K * NT);
+    for (int t = 0; t < NT; ++t) {
+        for (int k = 0; k < K; ++k) {
+            out[(size_t) k + (size_t) t * K] = alpha[(size_t) k + h * K + (size_t) t * K * HC];
+        }
+    }
+    return out;
 }
 
 static std::vector<float> alpha_ref(const std::vector<float> & logits, int K) {
@@ -567,11 +590,7 @@ struct builder {
 
     // the per-(token, stream) RMS of x: {HID, HC, NT} -> {1, HC, NT}
     ggml_tensor * rms_val(ggml_context * ctx, ggml_tensor * x) {
-        ggml_tensor * r = ggml_mul(ctx, x, x);
-        r               = ggml_mul_mat(ctx, p.L_ones_hid, r);
-        r               = ggml_scale(ctx, r, 1.0f / HID);
-        r               = ggml_add(ctx, r, p.L_eps);
-        return ggml_sqrt(ctx, r);
+        return ggml_sqrt(ctx, ggml_scale(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, x, x)), 1.0f / HID));
     }
 
     ggml_tensor * rms_match(ggml_context * ctx, ggml_tensor * src, ggml_tensor * ref) {
@@ -581,11 +600,6 @@ struct builder {
     // GroupedOnePlusRMSNorm: rmsnorm with the zero-centered weight (1 + w)
     ggml_tensor * grouped_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w) {
         return ggml_mul(ctx, rms_norm(ctx, x), ggml_add(ctx, w, p.L_ones));
-    }
-
-    // {HID, HC, NT} -> {S, NT} -> {HC*QDIM, NT}
-    ggml_tensor * proj(ggml_context * ctx, ggml_tensor * W, ggml_tensor * state) {
-        return ggml_mul_mat(ctx, W, ggml_view_2d(ctx, state, S, NT, state->nb[2], 0));
     }
 
     // tanh(base + pass[pi] + rem[ri]) -> {HID, HC, 1}, broadcast over tokens by the caller
@@ -600,7 +614,9 @@ struct builder {
         return ggml_tanh(ctx, g);
     }
 
-    // per-stream attention over the candidate states -> {HID, HC, NT}
+    // attention over the candidate states, one stream at a time the way the model does it: the stream's query
+    // reads every candidate's key, one softmax per stream and token picks how much of each pass to keep, and the
+    // streams are concatenated back into the {HID, HC, NT} state
     ggml_tensor * blend(ggml_context *                     ctx,
                         ggml_tensor *                      from,
                         const std::vector<ggml_tensor *> & cands,
@@ -609,43 +625,68 @@ struct builder {
                         int                                ri) {
         const int K = (int) cands.size();
 
-        ggml_tensor * q = proj(ctx, p.L_q_proj, rms_norm(ctx, from));
-        q               = ggml_add(ctx, q,
-                                   ggml_view_2d(ctx, p.L_q_pass, HC * QDIM, 1, p.L_q_pass->nb[1],
-                                                (int64_t) (clamp_slot(pi, MEP) * HC * QDIM * sizeof(float))));
-        q               = ggml_add(ctx, q,
-                                   ggml_view_2d(ctx, p.L_q_rem, HC * QDIM, 1, p.L_q_rem->nb[1],
-                                                (int64_t) (clamp_slot(ri, MEP) * HC * QDIM * sizeof(float))));
-        probe(q, "q");
-
-        ggml_tensor * logits = nullptr;
-
-        for (int k = 0; k < K; ++k) {
-            ggml_tensor * kv = proj(ctx, p.L_k_proj, rms_norm(ctx, cands[k]));
-            probe(kv, "kv");
-
-            ggml_tensor * qk = ggml_mul(ctx, q, kv);
-            qk               = ggml_view_3d(ctx, qk, QDIM, HC, NT, QDIM * sizeof(float), HC * QDIM * sizeof(float), 0);
-            ggml_tensor * lg = ggml_mul_mat(ctx, p.L_ones_qdim, qk);
-            lg               = ggml_scale(ctx, lg, 1.0f / sqrtf((float) QDIM));
-
-            ggml_tensor * bias = k == 0 ? ggml_view_3d(ctx, bias_first, 1, HC, 1, sizeof(float), 0, 0) :
-                                          ggml_view_3d(ctx, p.L_slot_bias, 1, HC, 1, sizeof(float), 0,
-                                                       (int64_t) (clamp_slot(k, MEP) * HC * sizeof(float)));
-            lg                 = ggml_add(ctx, lg, bias);
-            logits             = logits ? ggml_concat(ctx, logits, lg, 0) : lg;
-        }
-
-        ggml_tensor * alpha = ggml_soft_max(ctx, logits);
-        probe(alpha, "alpha");
-
         ggml_tensor * out = nullptr;
-        for (int k = 0; k < K; ++k) {
-            ggml_tensor * a =
-                ggml_view_3d(ctx, alpha, 1, HC, NT, alpha->nb[1], alpha->nb[2], (int64_t) (k * alpha->nb[0]));
-            ggml_tensor * term = ggml_mul(ctx, cands[k], a);
-            out                = out ? ggml_add(ctx, out, term) : term;
+
+        for (int h = 0; h < HC; ++h) {
+            const bool probe_h = h == HC - 1;  // one stream is enough to say the views land on it
+
+            ggml_tensor * q = ggml_mul_mat(ctx,
+                                           ggml_view_2d(ctx, p.L_q_proj, HID, QDIM, p.L_q_proj->nb[1],
+                                                        h * p.L_q_proj->nb[2]),
+                                           rms_norm(ctx, ggml_view_2d(ctx, from, HID, NT, from->nb[2], h * from->nb[1])));
+            q = ggml_add(ctx, q,
+                         ggml_add(ctx,
+                                  ggml_view_2d(ctx, p.L_q_pass, QDIM, 1, p.L_q_pass->nb[1],
+                                               h * p.L_q_pass->nb[1] + clamp_slot(pi, MEP) * p.L_q_pass->nb[2]),
+                                  ggml_view_2d(ctx, p.L_q_rem, QDIM, 1, p.L_q_rem->nb[1],
+                                               h * p.L_q_rem->nb[1] + clamp_slot(ri, MEP) * p.L_q_rem->nb[2])));
+            if (probe_h) {
+                probe(q, "q");
+            }
+
+            ggml_tensor * logits = nullptr;
+
+            for (int k = 0; k < K; ++k) {
+                ggml_tensor * kv = ggml_mul_mat(ctx,
+                                                ggml_view_2d(ctx, p.L_k_proj, HID, QDIM, p.L_k_proj->nb[1],
+                                                             h * p.L_k_proj->nb[2]),
+                                                rms_norm(ctx, ggml_view_2d(ctx, cands[k], HID, NT, cands[k]->nb[2],
+                                                                          h * cands[k]->nb[1])));
+                if (probe_h && k == 0) {
+                    probe(kv, "kv");
+                }
+
+                // one logit per candidate and token: how well its key lines up with this stream's query, over the
+                // whole width of the stream. slot 0 is the state the fold stands in, told by its own bias; the
+                // passes before it are slots 1.., each told by the file's bias for that slot
+                ggml_tensor * lg = ggml_scale(ctx, ggml_mean(ctx, ggml_mul(ctx, q, kv)), sqrtf((float) QDIM));
+                lg               = ggml_add(ctx, lg,
+                                            k == 0 ? ggml_view_2d(ctx, bias_first, 1, 1, bias_first->nb[1],
+                                                                 h * bias_first->nb[0]) :
+                                                     ggml_view_2d(ctx, p.L_slot_bias, 1, 1, p.L_slot_bias->nb[1],
+                                                                  h * p.L_slot_bias->nb[0] +
+                                                      clamp_slot(k - 1, MEP) * p.L_slot_bias->nb[1]));
+                logits = logits ? ggml_concat(ctx, logits, lg, 0) : lg;
+            }
+
+            ggml_tensor * alpha = ggml_soft_max(ctx, logits);
+            if (probe_h) {
+                probe(alpha, "alpha");
+            }
+
+            ggml_tensor * mix = nullptr;
+            for (int k = 0; k < K; ++k) {
+                ggml_tensor * a    = ggml_view_2d(ctx, alpha, 1, NT, alpha->nb[1], (int64_t) (k * alpha->nb[0]));
+                ggml_tensor * term = ggml_mul(ctx, ggml_view_2d(ctx, cands[k], HID, NT, cands[k]->nb[2],
+                                                                h * cands[k]->nb[1]),
+                                              a);
+                mix                = mix ? ggml_add(ctx, mix, term) : term;
+            }
+
+            ggml_tensor * stream = ggml_reshape_3d(ctx, mix, HID, 1, NT);
+            out                  = out ? ggml_concat(ctx, out, stream, 1) : stream;
         }
+
         return out;
     }
 
@@ -755,7 +796,6 @@ struct harness {
             fail("allocating buffers for the spike tensors");
             return;
         }
-        ggml_backend_tensor_set(p.L_eps, &EPS, 0, sizeof(float));
         for (auto & [t, v] : p.uploads()) {
             ggml_backend_tensor_set(t, v->data(), 0, v->size() * sizeof(float));
         }
@@ -792,7 +832,6 @@ struct harness {
             ggml_tensor * node = ggml_graph_get_tensor(gf, ggml_get_name(t));
             ggml_backend_tensor_set(node ? node : t, data, 0, n * sizeof(float));
         };
-        ggml_backend_tensor_set(p.L_eps, &EPS, 0, sizeof(float));
         for (auto & [t, v] : p.uploads()) {
             put(t, v->data(), v->size());
         }
@@ -907,9 +946,9 @@ int main() {
             fail(std::string("no probe named ") + what);
         };
 
-        expect("q", q_ref(H.p, H.h_anchor, pi, ri));
-        expect("kv", proj_ref(H.p.k_proj, rmsnorm_ref(hcands[0])));
-        expect("alpha", al);
+        expect("q", proj_stream(q_ref(H.p, H.h_anchor, pi, ri), (HC - 1) * QDIM));
+        expect("kv", proj_stream(proj_ref(H.p.k_fold, rmsnorm_ref(hcands[0])), (HC - 1) * QDIM));
+        expect("alpha", alpha_stream(al, K, HC - 1));
         expect("blend", st);
         expect("norm of the blend", grouped_norm_ref(st, H.p.w_ns));
         expect("norm of the anchor", grouped_norm_ref(H.h_anchor, H.p.w_na));
