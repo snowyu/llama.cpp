@@ -285,6 +285,17 @@ enum llama_loop_ctrl {
     LOOP_CTRL_COUNT,
 };
 
+// the attention an `attn` carry runs over the states of the passes it has already seen: a per-stream query from
+// the state the fold is standing in, one key per stream per candidate state, and a bias per candidate slot
+struct llama_layer_loop_attn {
+    struct ggml_tensor * q_proj     = nullptr;  // [n_embd, query, hc]
+    struct ggml_tensor * k_proj     = nullptr;
+    struct ggml_tensor * q_pass_emb = nullptr;  // [query, hc, rows]: the query also reads which pass this is ...
+    struct ggml_tensor * q_rem_emb  = nullptr;  // ... and how many passes are left after it
+    struct ggml_tensor * slot_bias  = nullptr;  // [hc, rows]: the bias of each candidate slot past the first
+    struct ggml_tensor * first_bias = nullptr;  // [hc]: the bias of the first slot, the state the fold stands in
+};
+
 struct llama_layer {
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
@@ -697,22 +708,25 @@ struct llama_layer {
     // a carried loop rebuilds the state a pass starts from and folds the passes into each other again at set
     // points inside the core. both stages read a gate as a base plus a bank per pass and per horizon: [0] is
     // the base, [1] the bank the pass index picks, [2] the bank the passes still to run pick. the entry is
-    // stored at the layer the core starts at, a mixer at the core layer it runs before
+    // stored at the layer the core starts at, a mixer at the core layer it runs at
     struct {
         struct ggml_tensor * lowrank_a;
         struct ggml_tensor * lowrank_b;
-        struct ggml_tensor * norm_prev;   // the state the pass before this one left
+        struct ggml_tensor * norm_blend;  // the state the fold blends in
         struct ggml_tensor * norm_anchor; // the state that entered the core
-        struct ggml_tensor * g_state[3];  // how far to move towards the previous pass's state
-        struct ggml_tensor * g_mix[3];    // how much of the low-rank branch to add
+        struct ggml_tensor * g_blend[3];  // how much of the state the fold blends in to keep
+        struct ggml_tensor * g_delta[3];  // how much of the low-rank branch to add
+        struct llama_layer_loop_attn attn;  // only an `attn` carry fills this in
     } loop_entry;
 
     struct {
         struct ggml_tensor * lowrank_a;
         struct ggml_tensor * lowrank_b;
         struct ggml_tensor * norm;
-        struct ggml_tensor * kappa[3];    // the stream is rescaled by 1 + kappa
-        struct ggml_tensor * gamma[3];    // how much of the low-rank branch to add
+        struct ggml_tensor * g_blend[3];  // the flat carry rescales the stream by 1 + this; the attn carry moves
+                                          // the stream towards the state the fold blended in by this much
+        struct ggml_tensor * g_delta[3];  // how much of the low-rank branch to add
+        struct llama_layer_loop_attn attn;
     } loop_mixer;
 
     struct llama_layer_posnet posnet;

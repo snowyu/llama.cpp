@@ -531,6 +531,10 @@ bool llama_loop_carry_from_name(const char * name, enum llama_loop_carry & kind)
         kind = LLAMA_LOOP_CARRY_FLAT;
         return true;
     }
+    if (strcmp(name, "attn") == 0) {
+        kind = LLAMA_LOOP_CARRY_ATTN;
+        return true;
+    }
 
     return false;
 }
@@ -540,6 +544,7 @@ const char * llama_loop_carry_name(enum llama_loop_carry kind) {
         case LLAMA_LOOP_CARRY_NONE:  return "none";
         case LLAMA_LOOP_CARRY_FIXED: return "fixed";
         case LLAMA_LOOP_CARRY_FLAT:  return "flat";
+        case LLAMA_LOOP_CARRY_ATTN:  return "attn";
         default:
             GGML_ABORT("%s: unknown loop carry kind %d\n", __func__, (int) kind);
     }

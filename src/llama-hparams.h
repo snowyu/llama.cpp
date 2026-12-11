@@ -29,6 +29,11 @@ enum llama_loop_carry {
     LLAMA_LOOP_CARRY_FLAT  = 2, // each pass restarts from a state the model builds out of the state entering the
                                 // core and the state the pass before it left, then folds passes into each other
                                 // again at set points inside the core; the file names those weights blk.*.loop_*
+    LLAMA_LOOP_CARRY_ATTN  = 3, // like flat, but each fold picks its blend over the states of every pass before
+                                // it rather than the one: a per-stream query from the state it is standing in
+                                // attends over candidate states rescaled to that state's own scale, and the
+                                // softmax over those candidates says how much of each pass to keep. the graph
+                                // therefore keeps one state per pass, not one
 };
 
 enum llama_expert_gating_func_type {

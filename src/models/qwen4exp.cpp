@@ -370,9 +370,40 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     // hangs the stage that starts a pass off the layer the core starts at. a carry the file names but does not
     // store is missing tensors here; tensors stored for a carry it does not name are never created, and
     // loading rejects either
-    if (hparams.loop.carry == LLAMA_LOOP_CARRY_FLAT) {
-        const int64_t rank = hparams.loop.gate_rank;
-        const int64_t rows = hparams.loop.carry_rows;
+    if (hparams.loop.carry == LLAMA_LOOP_CARRY_FLAT || hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN) {
+        const int64_t rank    = hparams.loop.gate_rank;
+        const int64_t rows    = hparams.loop.carry_rows;
+        const bool    is_attn = hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN;
+
+        // both carries read their two gates the same way: a base, a bank the pass index picks and a bank the
+        // passes still to run pick. only the names each family goes by differ between them
+        const auto load_gates = [&] (ggml_tensor * * gate, int il, enum llm_tensor base,
+                enum llm_tensor pass, enum llm_tensor rem) {
+            gate[0] = create_tensor(tn(base, "weight", il), { n_embd, hc },      trunk_flags);
+            gate[1] = create_tensor(tn(pass, "weight", il), { n_embd, hc, rows }, trunk_flags);
+            gate[2] = create_tensor(tn(rem,  "weight", il), { n_embd, hc, rows }, trunk_flags);
+        };
+
+        // an `attn` carry attends over the states of the passes before it. how wide its queries are is a fact of
+        // the file, not a key: the projections carry it in their own shape
+        int64_t qdim = 0;
+        if (is_attn) {
+            int64_t ne[GGML_MAX_DIMS];
+            if (ml.get_tensor_dims(tn(LLM_TENSOR_LOOP_ENTRY_QUERY, "weight", hparams.loop.core_start).str(), ne)) {
+                qdim = ne[1]; // [n_embd, query, hc]
+            }
+        }
+
+        const auto load_attn = [&] (struct llama_layer_loop_attn & w, int il, enum llm_tensor q,
+                enum llm_tensor k, enum llm_tensor q_pass, enum llm_tensor q_rem,
+                enum llm_tensor slot, enum llm_tensor first) {
+            w.q_proj     = create_tensor(tn(q,      "weight", il), { n_embd, qdim, hc }, trunk_flags);
+            w.k_proj     = create_tensor(tn(k,      "weight", il), { n_embd, qdim, hc }, trunk_flags);
+            w.q_pass_emb = create_tensor(tn(q_pass, "weight", il), { qdim, hc, rows },   trunk_flags);
+            w.q_rem_emb  = create_tensor(tn(q_rem,  "weight", il), { qdim, hc, rows },   trunk_flags);
+            w.slot_bias  = create_tensor(tn(slot,   "weight", il), { hc, rows },         trunk_flags);
+            w.first_bias = create_tensor(tn(first,  "weight", il), { hc },               trunk_flags);
+        };
 
         for (int il = (int) hparams.loop.core_start; il < (int) hparams.loop.core_end; ++il) {
             if (!ml.has_tensor(tn(LLM_TENSOR_LOOP_MIX_A, "weight", il))) {
@@ -381,43 +412,53 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
             auto & mix = layers[il].loop_mixer;
 
-            mix.lowrank_a = create_tensor(tn(LLM_TENSOR_LOOP_MIX_A,    "weight", il), { hc_dim, rank },     trunk_flags);
-            mix.lowrank_b = create_tensor(tn(LLM_TENSOR_LOOP_MIX_B,    "weight", il), { rank, hc_dim },     trunk_flags);
-            mix.norm      = create_tensor(tn(LLM_TENSOR_LOOP_MIX_NORM, "weight", il), { n_embd, hc },       trunk_flags);
+            mix.lowrank_a = create_tensor(tn(LLM_TENSOR_LOOP_MIX_A,    "weight", il), { hc_dim, rank }, trunk_flags);
+            mix.lowrank_b = create_tensor(tn(LLM_TENSOR_LOOP_MIX_B,    "weight", il), { rank, hc_dim }, trunk_flags);
+            mix.norm      = create_tensor(tn(LLM_TENSOR_LOOP_MIX_NORM, "weight", il), { n_embd, hc },   trunk_flags);
 
-            mix.kappa[0]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_KAPPA,      "weight", il), { n_embd, hc },       trunk_flags);
-            mix.kappa[1]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_KAPPA_PASS, "weight", il), { n_embd, hc, rows }, trunk_flags);
-            mix.kappa[2]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_KAPPA_REM,  "weight", il), { n_embd, hc, rows }, trunk_flags);
+            if (is_attn) {
+                load_gates(mix.g_blend, il, LLM_TENSOR_LOOP_MIX_G_STATE_BASE, LLM_TENSOR_LOOP_MIX_G_STATE_PASS,
+                        LLM_TENSOR_LOOP_MIX_G_STATE_REM);
+                load_gates(mix.g_delta, il, LLM_TENSOR_LOOP_MIX_GAMMA_BASE, LLM_TENSOR_LOOP_MIX_GAMMA_PASS,
+                        LLM_TENSOR_LOOP_MIX_GAMMA_REM);
 
-            mix.gamma[0]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_GAMMA,      "weight", il), { n_embd, hc },       trunk_flags);
-            mix.gamma[1]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_GAMMA_PASS, "weight", il), { n_embd, hc, rows }, trunk_flags);
-            mix.gamma[2]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_GAMMA_REM,  "weight", il), { n_embd, hc, rows }, trunk_flags);
+                load_attn(mix.attn, il, LLM_TENSOR_LOOP_MIX_QUERY, LLM_TENSOR_LOOP_MIX_KEY,
+                        LLM_TENSOR_LOOP_MIX_Q_PASS_EMB, LLM_TENSOR_LOOP_MIX_Q_REM_EMB,
+                        LLM_TENSOR_LOOP_MIX_SLOT_BIAS, LLM_TENSOR_LOOP_MIX_FIRST_BIAS);
+            } else {
+                load_gates(mix.g_blend, il, LLM_TENSOR_LOOP_MIX_KAPPA, LLM_TENSOR_LOOP_MIX_KAPPA_PASS,
+                        LLM_TENSOR_LOOP_MIX_KAPPA_REM);
+                load_gates(mix.g_delta, il, LLM_TENSOR_LOOP_MIX_GAMMA, LLM_TENSOR_LOOP_MIX_GAMMA_PASS,
+                        LLM_TENSOR_LOOP_MIX_GAMMA_REM);
+            }
         }
 
-        auto & entry = layers[hparams.loop.core_start].loop_entry;
+        const int il_entry = (int) hparams.loop.core_start;
+        auto &    entry    = layers[il_entry].loop_entry;
 
-        entry.lowrank_a   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_A, "weight", hparams.loop.core_start),
+        entry.lowrank_a   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_A, "weight", il_entry),
                 { 2*hc_dim, rank }, trunk_flags);
-        entry.lowrank_b   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_B, "weight", hparams.loop.core_start),
+        entry.lowrank_b   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_B, "weight", il_entry),
                 { rank, hc_dim }, trunk_flags);
-        entry.norm_prev   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_S, "weight", hparams.loop.core_start),
+        entry.norm_blend  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_S, "weight", il_entry),
                 { n_embd, hc }, trunk_flags);
-        entry.norm_anchor = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_A, "weight", hparams.loop.core_start),
+        entry.norm_anchor = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_A, "weight", il_entry),
                 { n_embd, hc }, trunk_flags);
 
-        entry.g_state[0]  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_STATE_BASE,      "weight", hparams.loop.core_start),
-                { n_embd, hc }, trunk_flags);
-        entry.g_state[1]  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_STATE_PASS, "weight", hparams.loop.core_start),
-                { n_embd, hc, rows }, trunk_flags);
-        entry.g_state[2]  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_STATE_REM,  "weight", hparams.loop.core_start),
-                { n_embd, hc, rows }, trunk_flags);
+        load_gates(entry.g_delta, il_entry, LLM_TENSOR_LOOP_ENTRY_G_MIX_BASE, LLM_TENSOR_LOOP_ENTRY_G_MIX_PASS,
+                LLM_TENSOR_LOOP_ENTRY_G_MIX_REM);
 
-        entry.g_mix[0]    = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_MIX_BASE,      "weight", hparams.loop.core_start),
-                { n_embd, hc }, trunk_flags);
-        entry.g_mix[1]    = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_MIX_PASS, "weight", hparams.loop.core_start),
-                { n_embd, hc, rows }, trunk_flags);
-        entry.g_mix[2]    = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_MIX_REM,  "weight", hparams.loop.core_start),
-                { n_embd, hc, rows }, trunk_flags);
+        if (is_attn) {
+            load_gates(entry.g_blend, il_entry, LLM_TENSOR_LOOP_ENTRY_G_OPEN_BASE,
+                    LLM_TENSOR_LOOP_ENTRY_G_OPEN_PASS, LLM_TENSOR_LOOP_ENTRY_G_OPEN_REM);
+
+            load_attn(entry.attn, il_entry, LLM_TENSOR_LOOP_ENTRY_QUERY, LLM_TENSOR_LOOP_ENTRY_KEY,
+                    LLM_TENSOR_LOOP_ENTRY_Q_PASS_EMB, LLM_TENSOR_LOOP_ENTRY_Q_REM_EMB,
+                    LLM_TENSOR_LOOP_ENTRY_SLOT_BIAS, LLM_TENSOR_LOOP_ENTRY_FIRST_BIAS);
+        } else {
+            load_gates(entry.g_blend, il_entry, LLM_TENSOR_LOOP_ENTRY_G_STATE_BASE,
+                    LLM_TENSOR_LOOP_ENTRY_G_STATE_PASS, LLM_TENSOR_LOOP_ENTRY_G_STATE_REM);
+        }
     }
 
     // the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream. a loop
@@ -622,15 +663,30 @@ static ggml_tensor * carry_lowrank(ggml_context * ctx, ggml_tensor * a, ggml_ten
     return ggml_reshape_3d(ctx, lo, n_embd, hc, nt);
 }
 
-// start an extra pass off: the state that entered the core, opened onto the state the pass before it left, plus
-// a low-rank branch read out of both. every term is RMS-matched back to the anchor, so a deeper pass cannot walk
-// the residual off the scale the trunk was trained on
+// how a carry ends a fold: move from the state it stands in towards the state it blended in, by one gate, and
+// add a low-rank branch, by another. the gates say how much, so a fold that keeps only what it stands in needs
+// no gate to be open
+static ggml_tensor * carry_fold(
+        ggml_context * ctx,
+        ggml_tensor * self,
+        ggml_tensor * blend,
+        ggml_tensor * delta,
+        ggml_tensor * g_blend,
+        ggml_tensor * g_delta) {
+    return ggml_add(ctx,
+            ggml_add(ctx, self, ggml_mul(ctx, ggml_sub(ctx, blend, self), g_blend)),
+            ggml_mul(ctx, delta, g_delta));
+}
+
+// start an extra pass off: the state that entered the core, opened onto the states the passes before it left,
+// plus a low-rank branch read out of both. every term is RMS-matched back to the anchor, so a deeper pass cannot
+// walk the residual off the scale the trunk was trained on
 ggml_tensor * llama_model_qwen4exp::graph::build_loop_entry(
         ggml_tensor * anchor,
-        ggml_tensor * prev,
-        int           il,
-        uint32_t      ip,
-        uint32_t      ir) {
+        const std::vector<ggml_tensor *> & exits,
+        int      il,
+        uint32_t ip,
+        uint32_t ir) {
     const auto & w = model.layers[il].loop_entry;
 
     const int64_t n_embd = anchor->ne[0];
@@ -638,10 +694,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_entry(
     const int64_t nt     = anchor->ne[2];
     const float   eps    = hparams.f_norm_rms_eps;
 
-    ggml_tensor * ns = carry_norm(ctx0, prev,   w.norm_prev,   eps);
-    ggml_tensor * na = carry_norm(ctx0, anchor, w.norm_anchor, eps);
+    const bool attn = hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN;
 
-    ggml_tensor * s_hat = carry_rms_match(ctx0, ns, anchor, eps);
+    // what the fold blends in: the state the pass before it left (a flat carry has a say about one pass at a
+    // time), or an attention over every pass before it (an attn carry reads them together)
+    ggml_tensor * s_blend;
+    ggml_tensor * ns;
+
+    if (attn) {
+        std::vector<ggml_tensor *> cand;
+        cand.push_back(anchor);
+        for (ggml_tensor * s : exits) {
+            cand.push_back(carry_rms_match(ctx0, s, anchor, eps));
+        }
+
+        s_blend = build_loop_blend(w.attn, anchor, cand, il, ip, ir);
+        ns      = carry_norm(ctx0, s_blend, w.norm_blend, eps);
+    } else {
+        ns      = carry_norm(ctx0, exits.back(), w.norm_blend, eps);
+        s_blend = carry_rms_match(ctx0, ns, anchor, eps);
+    }
+
+    ggml_tensor * na = carry_norm(ctx0, anchor, w.norm_anchor, eps);
 
     ggml_tensor * cat = ggml_concat(ctx0,
             ggml_view_2d(ctx0, ns, n_embd*hc, nt, ns->nb[2], 0),
@@ -651,42 +725,135 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_entry(
     delta               = ggml_reshape_3d(ctx0, delta, n_embd, hc, nt);
     delta               = carry_rms_match(ctx0, delta, anchor, eps);
 
-    ggml_tensor * g_state = carry_gate(ctx0, w.g_state[0], w.g_state[1], w.g_state[2], ip, ir, true);
-    ggml_tensor * g_mix   = carry_gate(ctx0, w.g_mix[0],   w.g_mix[1],   w.g_mix[2],   ip, ir, false);
+    // a flat carry adds its branch straight in; an attn carry says how much of it to add in a weight too
+    ggml_tensor * g_blend = carry_gate(ctx0, w.g_blend[0], w.g_blend[1], w.g_blend[2], ip, ir, true);
+    ggml_tensor * g_delta = carry_gate(ctx0, w.g_delta[0], w.g_delta[1], w.g_delta[2], ip, ir, attn);
 
-    ggml_tensor * out = ggml_add(ctx0,
-            ggml_add(ctx0, anchor, ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), g_state)),
-            ggml_mul(ctx0, delta, g_mix));
+    ggml_tensor * out = carry_fold(ctx0, anchor, s_blend, delta, g_blend, g_delta);
     cb(out, "hc_carry_entry", il);
 
     return out;
 }
 
-// fold the pass before into this one at a point inside the core: the state the previous pass left, read through
-// this layer's norm, becomes a low-rank branch added to the stream, which the file's kappa rescales
+// fold the passes before into this one at a point inside the core. the flat carry reads the state the pass
+// before it left as a low-rank branch added to the stream, which the file's own gate rescales; the attn carry
+// blends the states earlier passes reached at this layer into the stream, and adds a branch read out of that
+// blend. what the fold stands in is always kept, and the gates say how much of the rest to take
 ggml_tensor * llama_model_qwen4exp::graph::build_loop_mixer(
         ggml_tensor * x,
-        ggml_tensor * prev,
-        int           il,
-        uint32_t      ip,
-        uint32_t      ir) {
+        const std::vector<ggml_tensor *> & prev,
+        int      il,
+        uint32_t ip,
+        uint32_t ir) {
     const auto & w = model.layers[il].loop_mixer;
 
     const float eps = hparams.f_norm_rms_eps;
 
-    ggml_tensor * delta = carry_lowrank(ctx0, w.lowrank_a, w.lowrank_b, carry_norm(ctx0, prev, w.norm, eps));
-    delta               = carry_rms_match(ctx0, delta, x, eps);
+    const bool attn = hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN;
 
-    ggml_tensor * kappa = carry_gate(ctx0, w.kappa[0], w.kappa[1], w.kappa[2], ip, ir, false);
-    ggml_tensor * gamma = carry_gate(ctx0, w.gamma[0], w.gamma[1], w.gamma[2], ip, ir, false);
+    ggml_tensor * m_blend = nullptr;
+    ggml_tensor * delta;
 
-    // the stream is rescaled by (1 + kappa), written as kappa*x + x because a graph has no constant to add
-    ggml_tensor * out = ggml_add(ctx0,
-            ggml_add(ctx0, x, ggml_mul(ctx0, x, kappa)),
-            ggml_mul(ctx0, delta, gamma));
+    if (attn) {
+        std::vector<ggml_tensor *> cand;
+        cand.push_back(x);
+        for (ggml_tensor * t : prev) {
+            cand.push_back(carry_rms_match(ctx0, t, x, eps));
+        }
+
+        m_blend = build_loop_blend(w.attn, x, cand, il, ip, ir);
+        delta   = carry_lowrank(ctx0, w.lowrank_a, w.lowrank_b, carry_norm(ctx0, m_blend, w.norm, eps));
+    } else {
+        delta = carry_lowrank(ctx0, w.lowrank_a, w.lowrank_b, carry_norm(ctx0, prev.back(), w.norm, eps));
+    }
+
+    delta = carry_rms_match(ctx0, delta, x, eps);
+
+    ggml_tensor * g_blend = carry_gate(ctx0, w.g_blend[0], w.g_blend[1], w.g_blend[2], ip, ir, attn);
+    ggml_tensor * g_delta = carry_gate(ctx0, w.g_delta[0], w.g_delta[1], w.g_delta[2], ip, ir, attn);
+
+    ggml_tensor * out;
+    if (attn) {
+        out = carry_fold(ctx0, x, m_blend, delta, g_blend, g_delta);
+    } else {
+        // the stream is rescaled by (1 + gate), written as gate*x + x because a graph has no constant to add
+        out = ggml_add(ctx0,
+                ggml_add(ctx0, x, ggml_mul(ctx0, x, g_blend)),
+                ggml_mul(ctx0, delta, g_delta));
+    }
     cb(out, "hc_carry_mix", il);
 
     return out;
+}
+
+// the attention both `attn` folds run: a query per stream from the state the fold stands in, keys per stream per
+// candidate state, and a softmax over the candidates. candidate 0 is the state the fold stands in, biased by the
+// file's own bias for it; the rest are the states of the passes before, biased by the bank row of their slot
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_blend(
+        const struct llama_layer_loop_attn & w,
+        ggml_tensor * self,
+        const std::vector<ggml_tensor *> & cand,
+        int      il,
+        uint32_t ip,
+        uint32_t ir) {
+    const int64_t n_embd = self->ne[0];
+    const int64_t hc     = self->ne[1];
+    const int64_t nt     = self->ne[2];
+    const int64_t qdim   = w.q_proj->ne[1];
+    const int64_t rows   = w.slot_bias->ne[1];
+    const float   eps    = hparams.f_norm_rms_eps;
+
+    const int64_t slot_p = ip < (uint32_t) rows ? (int64_t) ip : rows - 1;
+    const int64_t slot_r = ir < (uint32_t) rows ? (int64_t) ir : rows - 1;
+
+    ggml_tensor * blend = nullptr;
+
+    for (int64_t h = 0; h < hc; ++h) {
+        // the query of one stream: the state the fold stands in normalised without a weight, and told which pass
+        // this is and how many passes are left after it
+        ggml_tensor * q = ggml_mul_mat(ctx0,
+                ggml_view_2d(ctx0, w.q_proj, n_embd, qdim, w.q_proj->nb[1], h*w.q_proj->nb[2]),
+                ggml_rms_norm(ctx0, ggml_view_2d(ctx0, self, n_embd, nt, self->nb[2], h*self->nb[1]), eps));
+        q = ggml_add(ctx0, q, ggml_add(ctx0,
+                    ggml_view_2d(ctx0, w.q_pass_emb, qdim, 1, w.q_pass_emb->nb[1],
+                            h*w.q_pass_emb->nb[1] + slot_p*w.q_pass_emb->nb[2]),
+                    ggml_view_2d(ctx0, w.q_rem_emb, qdim, 1, w.q_rem_emb->nb[1],
+                            h*w.q_rem_emb->nb[1] + slot_r*w.q_rem_emb->nb[2])));
+
+        ggml_tensor * logits = nullptr;
+
+        for (size_t k = 0; k < cand.size(); ++k) {
+            ggml_tensor * k_h = ggml_mul_mat(ctx0,
+                    ggml_view_2d(ctx0, w.k_proj, n_embd, qdim, w.k_proj->nb[1], h*w.k_proj->nb[2]),
+                    ggml_rms_norm(ctx0, ggml_view_2d(ctx0, cand[k], n_embd, nt, cand[k]->nb[2], h*cand[k]->nb[1]), eps));
+
+            // one logit per candidate and token: how well its key lines up with this stream's query, over the
+            // whole width of the stream
+            ggml_tensor * l = ggml_scale(ctx0, ggml_mean(ctx0, ggml_mul(ctx0, q, k_h)), sqrtf((float) qdim));
+            l = ggml_add(ctx0, l, k == 0
+                    ? ggml_view_2d(ctx0, w.first_bias, 1, 1, w.first_bias->nb[1], h*w.first_bias->nb[0])
+                    : ggml_view_2d(ctx0, w.slot_bias,  1, 1, w.slot_bias->nb[1],  h*w.slot_bias->nb[0] +
+                            ((int64_t) k - 1 < rows ? (int64_t) k - 1 : rows - 1)*w.slot_bias->nb[1]));
+
+            logits = logits ? ggml_concat(ctx0, logits, l, 0) : l;
+        }
+
+        ggml_tensor * alpha = ggml_soft_max(ctx0, logits);
+        ggml_tensor * mix   = nullptr;
+
+        for (size_t k = 0; k < cand.size(); ++k) {
+            ggml_tensor * a = ggml_view_2d(ctx0, alpha, 1, nt, alpha->nb[1], k*alpha->nb[0]);
+            ggml_tensor * c = ggml_view_2d(ctx0, cand[k], n_embd, nt, cand[k]->nb[2], h*cand[k]->nb[1]);
+
+            mix = mix ? ggml_add(ctx0, mix, ggml_mul(ctx0, c, a)) : ggml_mul(ctx0, c, a);
+        }
+
+        blend = blend ? ggml_concat(ctx0, blend, ggml_reshape_3d(ctx0, mix, n_embd, 1, nt), 1)
+                      : ggml_reshape_3d(ctx0, mix, n_embd, 1, nt);
+    }
+    cb(blend, "hc_carry_blend", il);
+
+    return blend;
 }
 
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
@@ -742,8 +909,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // a loop that carries takes the state at the start of every core pass, and starts the next one from that
     // state moved the file's gain towards the state the pass before it left. a loop that carries nothing has no
     // such places in its walk, so its passes run on from where the pass before them ended
-    ggml_tensor * hc_anchor    = nullptr;
-    ggml_tensor * hc_prev_exit = nullptr;
+    //
+    // a flat carry reads one pass at a time, so the state the last pass left is all it keeps. an attn carry reads
+    // them together, so the graph keeps one state per pass, and at the layers the file taps, one per pass per
+    // layer
+    ggml_tensor * hc_anchor = nullptr;
+    std::vector<ggml_tensor *> hc_exits;
+    std::vector<std::vector<ggml_tensor *>> hc_taps(n_layer);
+
+    const bool carry_attn = hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN;
 
     for (int istep = 0; istep < n_layer; ++istep) {
         const int il = hparams.trunk_slot(istep);
@@ -752,7 +926,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             if (hc_anchor == nullptr) {
                 hc_anchor = res_hc;
             } else {
-                GGML_ASSERT(hc_prev_exit != nullptr);
+                GGML_ASSERT(!hc_exits.empty());
 
                 // the pass that is starting and the passes left after it: what the gates of a carry with weights
                 // pick their banks by
@@ -762,10 +936,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 switch (hparams.loop.carry) {
                     case LLAMA_LOOP_CARRY_FIXED:
                         res_hc = ggml_add(ctx0, hc_anchor,
-                                ggml_scale(ctx0, ggml_sub(ctx0, hc_prev_exit, hc_anchor), hparams.loop.carry_gain));
+                                ggml_scale(ctx0, ggml_sub(ctx0, hc_exits.back(), hc_anchor), hparams.loop.carry_gain));
                         break;
                     case LLAMA_LOOP_CARRY_FLAT:
-                        res_hc = build_loop_entry(hc_anchor, hc_prev_exit, il, ip, ir);
+                    case LLAMA_LOOP_CARRY_ATTN:
+                        res_hc = build_loop_entry(hc_anchor, hc_exits, il, ip, ir);
                         break;
                     default:
                         GGML_ABORT("%s: carry kind %d has no maths in this model\n", __func__,
@@ -775,16 +950,21 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             }
         }
 
-        // a carried loop folds the pass before it into this one at the core layers the file named, before those
-        // layers run. the pass the file stores runs alone: what it left is the state the passes after it fold in,
-        // not one to fold itself
-        if (model.layers[il].loop_mixer.lowrank_a && hparams.loop_pass(istep) > 0) {
-            GGML_ASSERT(hc_prev_exit != nullptr);
+        // a carried loop folds the passes before it into this one at the core layers the file named, and keeps
+        // what each pass left there for the passes after it. a flat carry folds the state the pass before it left
+        // before those layers run; an attn carry folds the states earlier passes left at that layer after they
+        // run, where those layers write their exit. the pass the file stores runs alone: what it left is the
+        // state the passes after it fold in, not one to fold itself
+        const bool has_mixer = model.layers[il].loop_mixer.lowrank_a != nullptr;
+        const bool folding   = has_mixer && hparams.loop_pass(istep) > 0;
+
+        if (folding && !carry_attn) {
+            GGML_ASSERT(!hc_exits.empty());
 
             const uint32_t ip = hparams.loop_pass(istep) - 1;
             const uint32_t ir = hparams.loop.passes - 1 - hparams.loop_pass(istep);
 
-            res_hc = build_loop_mixer(res_hc, hc_prev_exit, il, ip, ir);
+            res_hc = build_loop_mixer(res_hc, hc_exits, il, ip, ir);
         }
 
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
@@ -843,8 +1023,19 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
 
+        if (folding && carry_attn) {
+            const uint32_t ip = hparams.loop_pass(istep) - 1;
+            const uint32_t ir = hparams.loop.passes - 1 - hparams.loop_pass(istep);
+
+            res_hc = build_loop_mixer(res_hc, hc_taps[il], il, ip, ir);
+        }
+
+        if (has_mixer && carry_attn) {
+            hc_taps[il].push_back(res_hc);
+        }
+
         if (hparams.is_pass_exit(istep)) {
-            hc_prev_exit = res_hc;
+            hc_exits.push_back(res_hc);
         }
     }
 

@@ -234,6 +234,9 @@ struct llama_model_loader {
     // backs the tensors. false when the file says nothing about that name
     bool has_tensor(const std::string & name) const;
 
+    // the dimensions a file gives a tensor, in ne[0..GGML_MAX_DIMS). false when the file says nothing about it
+    bool get_tensor_dims(const std::string & name, int64_t * ne) const;
+
     const struct ggml_tensor * check_tensor_dims(
             const std::string & name,
             const std::vector<int64_t> & ne,

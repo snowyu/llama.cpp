@@ -537,13 +537,13 @@ int main() {
         return llama_loop_carry_from_name(name, kind);
     };
 
-    if (!carry("none") || !carry("fixed") || !carry("flat")) {
+    if (!carry("none") || !carry("fixed") || !carry("flat") || !carry("attn")) {
         throw std::runtime_error("the carry kinds this code can run have to load");
     }
-    if (carry("attn") || carry("") || carry("Fixed")) {
+    if (carry("attention") || carry("") || carry("Fixed")) {
         throw std::runtime_error("a carry this code has no maths for has to be rejected, not run as none");
     }
-    printf("%-40s | none, fixed and flat\n", "carry kinds");
+    printf("%-40s | none, fixed, flat and attn\n", "carry kinds");
 
     const auto with_carry = [] (uint32_t core_start, uint32_t core_end, uint32_t passes, float gain) {
         return [=] {
@@ -559,16 +559,17 @@ int main() {
     expect_error("carry over one pass",          with_carry(6, 18, 1, 0.5f));
 
     // a carry that brings its own weights says how far it moves by those weights, so it has no gain to set:
-    // the geometry it runs over is the same one a parameter-free carry runs over
-    {
+    // the geometry it runs over is the same one a parameter-free carry runs over, whatever it carries between
+    // the passes
+    for (const enum llama_loop_carry kind : { LLAMA_LOOP_CARRY_FLAT, LLAMA_LOOP_CARRY_ATTN }) {
         llama_hparams h = make_hparams(24);
         h.expand_loop_slots(6, 18, 3);
-        h.set_loop_carry(LLAMA_LOOP_CARRY_FLAT, 0.0f);
+        h.set_loop_carry(kind, 0.0f);
 
-        if (h.loop.carry != LLAMA_LOOP_CARRY_FLAT) {
+        if (h.loop.carry != kind) {
             throw std::runtime_error("expected the weighted carry the file named");
         }
-        if (strcmp(llama_loop_carry_name(h.loop.carry), "flat") != 0) {
+        if (strcmp(llama_loop_carry_name(h.loop.carry), llama_loop_carry_name(kind)) != 0) {
             throw std::runtime_error("a loaded carry has to be saved back under the name that loaded it");
         }
 
@@ -583,7 +584,8 @@ int main() {
         }
         test_expand(h, phys);
         test_pass_bounds(h, { 6, 18, 30 }, { 17, 29, 41 });
-        printf("%-40s | the weights hold the gain, not a key\n", "weighted carry over 3 passes");
+        printf("%-28s %-6s | the weights hold the gain, not a key\n",
+                "weighted carry over 3 passes", llama_loop_carry_name(kind));
     }
 
     // a file that stores a set of cache slots per pass restarts where its slots say, not at a core boundary,

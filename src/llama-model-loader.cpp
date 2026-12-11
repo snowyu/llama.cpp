@@ -974,6 +974,22 @@ bool llama_model_loader::has_tensor(const std::string & name) const {
     return gguf_find_tensor(metadata, name.c_str()) >= 0;
 }
 
+bool llama_model_loader::get_tensor_dims(const std::string & name, int64_t * ne) const {
+    const auto * weight = get_weight(name.c_str());
+    if (weight) {
+        memcpy(ne, weight->tensor->ne, sizeof(weight->tensor->ne));
+        return true;
+    }
+
+    const int64_t tid = gguf_find_tensor(metadata, name.c_str());
+    if (tid < 0) {
+        return false;
+    }
+
+    memcpy(ne, gguf_get_tensor_ne(metadata, tid), GGML_MAX_DIMS*sizeof(ne[0]));
+    return true;
+}
+
 const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         const std::string & name,
         const std::vector<int64_t> & ne,
