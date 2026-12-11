@@ -2,7 +2,9 @@
 // hold weights, and how many layers a file has to describe. no model file is needed.
 #include "llama-hparams.h"
 
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <numeric>
 #include <stdexcept>
@@ -103,6 +105,31 @@ static void test_trunk_walk(const llama_hparams & h, const std::vector<int> & ex
 
         if (h.layer_phys(slot) != expect_phys[step]) {
             throw std::runtime_error("step " + std::to_string(step) + " runs layer " + std::to_string(h.layer_phys(slot)) + ", expected " + std::to_string(expect_phys[step]));
+        }
+    }
+}
+
+// where the model's carry takes the state entering a pass and leaves the state one pass produced: the places a
+// graph reads and writes the carried state. a loop that carries nothing has none of them
+static void test_pass_bounds(const llama_hparams & h, const std::vector<int> & starts, const std::vector<int> & ends) {
+    std::vector<bool> want_start(h.n_layer(), false);
+    std::vector<bool> want_end(h.n_layer(), false);
+
+    for (int step : starts) {
+        want_start[step] = true;
+    }
+    for (int step : ends) {
+        want_end[step] = true;
+    }
+
+    for (uint32_t step = 0; step < h.n_layer(); ++step) {
+        if (h.is_pass_entry(step) != want_start[step]) {
+            throw std::runtime_error("step " + std::to_string(step) + " " +
+                    (h.is_pass_entry(step) ? "starts" : "does not start") + " a pass");
+        }
+        if (h.is_pass_exit(step) != want_end[step]) {
+            throw std::runtime_error("step " + std::to_string(step) + " " +
+                    (h.is_pass_exit(step) ? "ends" : "does not end") + " a pass");
         }
     }
 }
@@ -299,6 +326,7 @@ int main() {
 
         test_expand(h, phys);
         test_trunk_walk(h, core_then_tails({ {0, 12}, {12, 28, 4}, {28, 40} }));
+        test_pass_bounds(h, {}, {}); // nothing carries between these passes, so the walk has no place to do it
         printf("%-40s | %u slots\n", "40 layers + nextn, core [12,28) x4", h.n_layer_all);
     }
 
@@ -345,6 +373,49 @@ int main() {
 
         test_expand(h, { 0, 1, 0, 1, 4 });
         printf("%-40s | %u slots\n", "2 layers x2 + nextn", h.n_layer_all);
+    }
+
+    // the carry a loop runs between its passes: the trunk walks the same steps, but the state entering each
+    // pass after the first is the state that entered the core, moved towards the state the pass before it left
+    {
+        llama_hparams h = make_hparams(24);
+        h.expand_loop_slots(6, 18, 3);
+        h.set_loop_carry(LLAMA_LOOP_CARRY_FIXED, 0.5f);
+
+        if (h.loop.carry != LLAMA_LOOP_CARRY_FIXED || h.loop.carry_gain != 0.5f) {
+            throw std::runtime_error("expected the carry the file named");
+        }
+        if (strcmp(llama_loop_carry_name(h.loop.carry), "fixed") != 0) {
+            throw std::runtime_error("a loaded carry has to be saved back under the name that loaded it");
+        }
+
+        std::vector<int> phys;
+        for (uint32_t il = 0; il < 24; ++il) {
+            phys.push_back(il);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int il = 6; il < 18; ++il) {
+                phys.push_back(il);
+            }
+        }
+
+        // the carry moves no slot and adds no step: it only decides what state a pass starts from
+        test_expand(h, phys);
+        test_trunk_walk(h, core_then_tails({ {0, 6}, {6, 18, 3}, {18, 24} }));
+        test_pass_bounds(h, { 6, 18, 30 }, { 17, 29, 41 });
+        printf("%-40s | fixed carry over 3 passes\n", "core [6,18) x3 with a carry");
+    }
+
+    // the same carry on a model that also has nextn layers: the trunk walks around the nextn slots, so the
+    // pass boundaries stay where the core is in the walk
+    {
+        llama_hparams h = make_hparams(41);
+        h.n_layer_nextn = 1;
+        h.expand_loop_slots(12, 28, 4);
+        h.set_loop_carry(LLAMA_LOOP_CARRY_FIXED, 0.25f);
+
+        test_pass_bounds(h, { 12, 28, 44, 60 }, { 27, 43, 59, 75 });
+        printf("%-40s | 4 passes over 16 of the 40 layers\n", "40 layers + nextn with a carry");
     }
 
     // a model without a loop visits each stored layer once, including nextn layers
@@ -441,6 +512,42 @@ int main() {
         repeat_layout(h, { 0, 1, 0, 1 });
         h.kv_source_impl[3] = 0; // slot 3 repeats layer 1, but would read layer 0's cache
         h.set_loop_slots(2, 2);
+    });
+
+    // the carry of a loop is file-controlled too, and a carry that the code has no maths for is not a carry
+    const auto carry = [] (const char * name) {
+        enum llama_loop_carry kind = LLAMA_LOOP_CARRY_NONE;
+        return llama_loop_carry_from_name(name, kind);
+    };
+
+    if (!carry("none") || !carry("fixed")) {
+        throw std::runtime_error("the carry kinds this code can run have to load");
+    }
+    if (carry("attn") || carry("") || carry("Fixed")) {
+        throw std::runtime_error("a carry this code has no maths for has to be rejected, not run as none");
+    }
+    printf("%-40s | none and fixed\n", "carry kinds");
+
+    const auto with_carry = [] (uint32_t core_start, uint32_t core_end, uint32_t passes, float gain) {
+        return [=] {
+            llama_hparams h = make_hparams(24);
+            h.expand_loop_slots(core_start, core_end, passes);
+            h.set_loop_carry(LLAMA_LOOP_CARRY_FIXED, gain);
+        };
+    };
+
+    expect_error("carry gain above 1",           with_carry(6, 18, 3, 1.5f));
+    expect_error("carry gain below 0",           with_carry(6, 18, 3, -0.5f));
+    expect_error("carry gain that is not a number", with_carry(6, 18, 3, std::nanf("")));
+    expect_error("carry over one pass",          with_carry(6, 18, 1, 0.5f));
+
+    // a file that stores a set of cache slots per pass restarts where its slots say, not at a core boundary,
+    // so a carry that restarts the trunk has nothing to restart in it
+    expect_error("carry on a loop of stored slots", [] {
+        llama_hparams h = make_hparams(4);
+        repeat_layout(h, { 0, 1, 0, 1 });
+        h.set_loop_slots(2, 2);
+        h.set_loop_carry(LLAMA_LOOP_CARRY_FIXED, 0.5f);
     });
 
     return 0;

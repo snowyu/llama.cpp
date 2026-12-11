@@ -173,7 +173,8 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
 
     // a looped qwen4exp stores its layers once and runs the core [start, end) once per pass. the message carry
     // of the loops outside llama.cpp needs weights this model has no place for, so a loop here runs the core
-    // again and hands the trunk residual straight to the next pass
+    // again and either hands the trunk residual straight to the next pass or restarts each pass from the state
+    // that entered the core, moved towards the state the pass before it left
     uint32_t n_passes = 1;
     ml.get_key(LLM_KV_LOOP_COUNT, n_passes, false);
 
@@ -185,6 +186,24 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_LOOP_END,   core_end);
 
         hparams.expand_loop_slots(core_start, core_end, n_passes);
+    }
+
+    // what the passes carry is read whether or not this model loops: set_loop_carry rejects a carry the
+    // geometry has nowhere to put, so a file that names one is not quietly run as a model that has none
+    std::string carry_kind = "none";
+    if (ml.get_key(LLM_KV_LOOP_CARRY_KIND, carry_kind, false)) {
+        enum llama_loop_carry carry;
+
+        if (!llama_loop_carry_from_name(carry_kind.c_str(), carry)) {
+            throw std::runtime_error(format("qwen4exp: loop carry '%s' has no maths here to run it", carry_kind.c_str()));
+        }
+
+        float gain = 0.0f;
+        if (carry != LLAMA_LOOP_CARRY_NONE) {
+            ml.get_key(LLM_KV_LOOP_CARRY_GAIN, gain); // a carry that moves has to say how far
+        }
+
+        hparams.set_loop_carry(carry, gain);
     }
 }
 
@@ -526,8 +545,27 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     // the trunk runs its steps in the order the loop says: the layers before the core, the core once per pass,
     // the layers after the core. each step is a cache slot of its own, so every pass keeps its own KV
+
+    // a loop that carries takes the state at the start of every core pass, and starts the next one from that
+    // state moved the file's gain towards the state the pass before it left. a loop that carries nothing has no
+    // such places in its walk, so its passes run on from where the pass before them ended
+    ggml_tensor * hc_anchor    = nullptr;
+    ggml_tensor * hc_prev_exit = nullptr;
+
     for (int istep = 0; istep < n_layer; ++istep) {
         const int il = hparams.trunk_slot(istep);
+
+        if (hparams.is_pass_entry(istep)) {
+            if (hc_anchor == nullptr) {
+                hc_anchor = res_hc;
+            } else {
+                GGML_ASSERT(hc_prev_exit != nullptr);
+
+                res_hc = ggml_add(ctx0, hc_anchor,
+                        ggml_scale(ctx0, ggml_sub(ctx0, hc_prev_exit, hc_anchor), hparams.loop.carry_gain));
+                cb(res_hc, "hc_carry", il);
+            }
+        }
 
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -584,6 +622,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
+
+        if (hparams.is_pass_exit(istep)) {
+            hc_prev_exit = res_hc;
+        }
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer

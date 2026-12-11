@@ -248,6 +248,13 @@ void llama_model_saver::add_kv_from_model() {
             default:
                 break; // the archs that store a set of layers per pass describe their loop with their own keys
         }
+
+        // what the passes carry to the next one is part of the loop: a file that lost it would reload as a
+        // model whose passes run on without ever reading the pass before them
+        if (hparams.loop.carry != LLAMA_LOOP_CARRY_NONE) {
+            add_kv(LLM_KV_LOOP_CARRY_KIND,      llama_loop_carry_name(hparams.loop.carry));
+            add_kv(LLM_KV_LOOP_CARRY_GAIN,      hparams.loop.carry_gain);
+        }
     }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);

@@ -20,6 +20,14 @@ enum llama_loop_keys {
     LLAMA_LOOP_KEYS_NUM_LOOPS  = 2, // {arch}.num_loops, plus skip_loop_final_norm
 };
 
+// how a looped model carries the trunk state from one pass to the next. the kinds are a closed set: a file
+// naming one this code has no maths for is a load error, never a model that silently runs without its carry
+enum llama_loop_carry {
+    LLAMA_LOOP_CARRY_NONE  = 0, // each pass continues from the state the pass before it left behind
+    LLAMA_LOOP_CARRY_FIXED = 1, // each pass restarts from the state entering the core, moved a fixed step towards
+                                // the state the pass before it left behind; needs no weights of its own
+};
+
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX        = 1,
@@ -93,6 +101,11 @@ struct llama_hparams {
         uint32_t gate_rank  = 0; // width of the cross-pass message controller, 0 when the carry needs no weights
         bool     varying    = false; // trained for a varying number of passes
         bool     skip_final_norm = false; // the passes before the last one skip the final norm
+
+        // what the passes hand to the next one, and how far: see llama_loop_carry. the graph reaches the state
+        // it carries through the pass boundaries of its walk (is_trunk_pass_start / is_trunk_pass_end)
+        enum llama_loop_carry carry = LLAMA_LOOP_CARRY_NONE;
+        float    carry_gain = 0.0f;
 
         // the visit map: cache slot il runs the stored layer slot_phys[il], itself when nothing repeats
         std::array<uint32_t, LLAMA_MAX_LAYERS> slot_phys = {};
@@ -623,6 +636,16 @@ struct llama_hparams {
     // pass, the layers after the core. the nextn layers are not part of the walk
     uint32_t trunk_slot(uint32_t step) const;
 
+    // where the model's carry takes the state entering a pass and where it leaves the state one pass produced:
+    // the first and last layer of a core pass. a model that carries nothing has neither, and a loop whose file
+    // names a slot per pass restarts at its slots instead of at a core boundary
+    bool is_pass_entry(uint32_t step) const;
+    bool is_pass_exit(uint32_t step) const;
+
+    // say what the loop carries between its passes. the geometry has to be loaded first: a carry needs passes
+    // to carry between, and only a loop that names its core has a place to restart every pass at
+    void set_loop_carry(enum llama_loop_carry kind, float gain);
+
     // describe a loop over the core [core_start, core_end) and give the extra passes slots of their own
     void expand_loop_slots(uint32_t core_start, uint32_t core_end, uint32_t passes,
             enum llama_loop_keys keys = LLAMA_LOOP_KEYS_CORE);
@@ -682,5 +705,9 @@ struct llama_hparams {
 
     bool use_mrope() const;
 };
+
+// the names the carry kinds go by in a file, and the way back. false for a kind this code has no maths for
+bool llama_loop_carry_from_name(const char * name, enum llama_loop_carry & kind);
+const char * llama_loop_carry_name(enum llama_loop_carry kind);
 
 static_assert(std::is_trivially_copyable<llama_hparams>::value, "llama_hparams must be trivially copyable");

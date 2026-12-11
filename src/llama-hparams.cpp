@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <stdexcept>
 
 void llama_hparams::set_swa_pattern(uint32_t n_pattern, bool dense_first) {
@@ -436,6 +437,87 @@ uint32_t llama_hparams::trunk_slot(uint32_t step) const {
     }
 
     return loop.core_end + (step - loop.passes * len); // the layers after the core run once, in their own slots
+}
+
+// the core passes of a trunk walk: [core_start, core_start + passes * len), len layers at a time. only a model
+// that carries has boundaries to carry at: the passes of a loop that carries nothing run on from the state the
+// pass before them left, so there is nothing to take or leave at a boundary
+static bool carry_step(const llama_hparams & h, uint32_t step) {
+    if (step >= h.n_layer()) {
+        GGML_ABORT("%s: trunk step %u out of bounds (n_layer: %u)\n", __func__, step, h.n_layer());
+    }
+
+    if (h.loop.carry == LLAMA_LOOP_CARRY_NONE) {
+        return false;
+    }
+
+    // set_loop_carry only accepts a loop that names its core, and a file that stores a set of cache slots per
+    // pass restarts where its slots say, not at a core boundary
+    if (h.loop.keys != LLAMA_LOOP_KEYS_CORE || h.loop.passes < 2) {
+        return false;
+    }
+
+    const uint32_t len = h.loop.core_end - h.loop.core_start;
+
+    return step >= h.loop.core_start && step < h.loop.core_start + h.loop.passes * len;
+}
+
+bool llama_hparams::is_pass_entry(uint32_t step) const {
+    if (!carry_step(*this, step)) {
+        return false;
+    }
+
+    return (step - loop.core_start) % (loop.core_end - loop.core_start) == 0;
+}
+
+bool llama_hparams::is_pass_exit(uint32_t step) const {
+    if (!carry_step(*this, step)) {
+        return false;
+    }
+
+    return (step - loop.core_start) % (loop.core_end - loop.core_start) == loop.core_end - loop.core_start - 1;
+}
+
+void llama_hparams::set_loop_carry(enum llama_loop_carry kind, float gain) {
+    if (kind == LLAMA_LOOP_CARRY_NONE) {
+        return;
+    }
+
+    // the geometry comes from the file, so check it before anything reads it back
+    if (loop.keys != LLAMA_LOOP_KEYS_CORE) {
+        throw std::runtime_error("a carry restarts the passes of a loop over a core: this model has no such loop");
+    }
+    if (loop.passes < 2) {
+        throw std::runtime_error("a loop over one pass has no pass to carry to");
+    }
+    if (!(gain >= 0.0f && gain <= 1.0f)) {
+        throw std::runtime_error(format("loop carry gain %g is not a number in [0, 1]", gain));
+    }
+
+    loop.carry      = kind;
+    loop.carry_gain = gain;
+}
+
+bool llama_loop_carry_from_name(const char * name, enum llama_loop_carry & kind) {
+    if (strcmp(name, "none") == 0) {
+        kind = LLAMA_LOOP_CARRY_NONE;
+        return true;
+    }
+    if (strcmp(name, "fixed") == 0) {
+        kind = LLAMA_LOOP_CARRY_FIXED;
+        return true;
+    }
+
+    return false;
+}
+
+const char * llama_loop_carry_name(enum llama_loop_carry kind) {
+    switch (kind) {
+        case LLAMA_LOOP_CARRY_NONE:  return "none";
+        case LLAMA_LOOP_CARRY_FIXED: return "fixed";
+        default:
+            GGML_ABORT("%s: unknown loop carry kind %d\n", __func__, (int) kind);
+    }
 }
 
 template <typename Field>

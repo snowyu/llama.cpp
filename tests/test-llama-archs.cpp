@@ -619,6 +619,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
         ms.add_kv(LLM_KV_LOOP_END,   uint32_t(3));
         ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        // each pass after the first starts from the state that entered the core, moved a fixed step towards the
+        // state the pass before it left: carry weights of none, so the pass count is the whole choice
+        ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "fixed");
+        ms.add_kv(LLM_KV_LOOP_CARRY_GAIN, 0.5f);
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
