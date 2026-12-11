@@ -478,6 +478,20 @@ bool llama_hparams::is_pass_exit(uint32_t step) const {
     return (step - loop.core_start) % (loop.core_end - loop.core_start) == loop.core_end - loop.core_start - 1;
 }
 
+uint32_t llama_hparams::loop_pass(uint32_t step) const {
+    if (step >= n_layer()) {
+        GGML_ABORT("%s: trunk step %u out of bounds (n_layer: %u)\n", __func__, step, n_layer());
+    }
+
+    // the core passes are the ones carry_step admits: only a graph standing in one may ask which pass it is in
+    if (!carry_step(*this, step)) {
+        GGML_ABORT("%s: trunk step %u is not inside a core pass (core [%u, %u) x%u)\n", __func__, step,
+                loop.core_start, loop.core_end, loop.passes);
+    }
+
+    return (step - loop.core_start) / (loop.core_end - loop.core_start);
+}
+
 void llama_hparams::set_loop_carry(enum llama_loop_carry kind, float gain) {
     if (kind == LLAMA_LOOP_CARRY_NONE) {
         return;
@@ -490,8 +504,14 @@ void llama_hparams::set_loop_carry(enum llama_loop_carry kind, float gain) {
     if (loop.passes < 2) {
         throw std::runtime_error("a loop over one pass has no pass to carry to");
     }
-    if (!(gain >= 0.0f && gain <= 1.0f)) {
-        throw std::runtime_error(format("loop carry gain %g is not a number in [0, 1]", gain));
+    if (kind == LLAMA_LOOP_CARRY_FIXED) {
+        // a carry with no weights of its own says how far it moves, and nothing else
+        if (!(gain >= 0.0f && gain <= 1.0f)) {
+            throw std::runtime_error(format("loop carry gain %g is not a number in [0, 1]", gain));
+        }
+    } else {
+        // a carry that brings weights says how far it moves in them
+        gain = 0.0f;
     }
 
     loop.carry      = kind;
@@ -507,6 +527,10 @@ bool llama_loop_carry_from_name(const char * name, enum llama_loop_carry & kind)
         kind = LLAMA_LOOP_CARRY_FIXED;
         return true;
     }
+    if (strcmp(name, "flat") == 0) {
+        kind = LLAMA_LOOP_CARRY_FLAT;
+        return true;
+    }
 
     return false;
 }
@@ -515,6 +539,7 @@ const char * llama_loop_carry_name(enum llama_loop_carry kind) {
     switch (kind) {
         case LLAMA_LOOP_CARRY_NONE:  return "none";
         case LLAMA_LOOP_CARRY_FIXED: return "fixed";
+        case LLAMA_LOOP_CARRY_FLAT:  return "flat";
         default:
             GGML_ABORT("%s: unknown loop carry kind %d\n", __func__, (int) kind);
     }

@@ -132,6 +132,23 @@ static void test_pass_bounds(const llama_hparams & h, const std::vector<int> & s
                     (h.is_pass_exit(step) ? "ends" : "does not end") + " a pass");
         }
     }
+
+    // a carry with weights picks its gates by the pass a step stands in and the passes left after it, so the walk
+    // has to be able to say which pass it stands in: entry, middle and exit of every pass
+    if (h.loop.carry != LLAMA_LOOP_CARRY_NONE) {
+        const uint32_t len = h.loop.core_end - h.loop.core_start;
+
+        for (uint32_t pass = 0; pass < h.loop.passes; ++pass) {
+            for (uint32_t off : { 0u, len / 2, len - 1 }) {
+                const uint32_t step = h.loop.core_start + pass * len + off;
+
+                if (h.loop_pass(step) != pass) {
+                    throw std::runtime_error("step " + std::to_string(step) + " runs pass " +
+                            std::to_string(h.loop_pass(step)) + ", not " + std::to_string(pass));
+                }
+            }
+        }
+    }
 }
 
 // a file that describes every cache slot: copy the layout of the layer each slot repeats, so the
@@ -520,13 +537,13 @@ int main() {
         return llama_loop_carry_from_name(name, kind);
     };
 
-    if (!carry("none") || !carry("fixed")) {
+    if (!carry("none") || !carry("fixed") || !carry("flat")) {
         throw std::runtime_error("the carry kinds this code can run have to load");
     }
     if (carry("attn") || carry("") || carry("Fixed")) {
         throw std::runtime_error("a carry this code has no maths for has to be rejected, not run as none");
     }
-    printf("%-40s | none and fixed\n", "carry kinds");
+    printf("%-40s | none, fixed and flat\n", "carry kinds");
 
     const auto with_carry = [] (uint32_t core_start, uint32_t core_end, uint32_t passes, float gain) {
         return [=] {
@@ -540,6 +557,34 @@ int main() {
     expect_error("carry gain below 0",           with_carry(6, 18, 3, -0.5f));
     expect_error("carry gain that is not a number", with_carry(6, 18, 3, std::nanf("")));
     expect_error("carry over one pass",          with_carry(6, 18, 1, 0.5f));
+
+    // a carry that brings its own weights says how far it moves by those weights, so it has no gain to set:
+    // the geometry it runs over is the same one a parameter-free carry runs over
+    {
+        llama_hparams h = make_hparams(24);
+        h.expand_loop_slots(6, 18, 3);
+        h.set_loop_carry(LLAMA_LOOP_CARRY_FLAT, 0.0f);
+
+        if (h.loop.carry != LLAMA_LOOP_CARRY_FLAT) {
+            throw std::runtime_error("expected the weighted carry the file named");
+        }
+        if (strcmp(llama_loop_carry_name(h.loop.carry), "flat") != 0) {
+            throw std::runtime_error("a loaded carry has to be saved back under the name that loaded it");
+        }
+
+        std::vector<int> phys;
+        for (uint32_t il = 0; il < 24; ++il) {
+            phys.push_back(il);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int il = 6; il < 18; ++il) {
+                phys.push_back(il);
+            }
+        }
+        test_expand(h, phys);
+        test_pass_bounds(h, { 6, 18, 30 }, { 17, 29, 41 });
+        printf("%-40s | the weights hold the gain, not a key\n", "weighted carry over 3 passes");
+    }
 
     // a file that stores a set of cache slots per pass restarts where its slots say, not at a core boundary,
     // so a carry that restarts the trunk has nothing to restart in it

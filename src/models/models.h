@@ -3145,6 +3145,24 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // the carry of a looped model, at the two places a carry has: the stage that starts an extra pass off
+        // the state that entered the core and the state the pass before it left, and the fold of one pass into
+        // another that the file puts at set points inside the core. ip is the pass being started (0 for the
+        // first extra pass), ir the passes still to run after it
+        ggml_tensor * build_loop_entry(
+                    ggml_tensor * anchor,
+                    ggml_tensor * prev,
+                            int   il,
+                    uint32_t      ip,
+                    uint32_t      ir);
+
+        ggml_tensor * build_loop_mixer(
+                    ggml_tensor * x,
+                    ggml_tensor * prev,
+                            int   il,
+                    uint32_t      ip,
+                    uint32_t      ir);
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,

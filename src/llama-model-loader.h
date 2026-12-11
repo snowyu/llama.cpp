@@ -230,6 +230,10 @@ struct llama_model_loader {
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 
+    // the shape a file gives a tensor: from the tensor it holds, or from the record it declares when no file
+    // backs the tensors. false when the file says nothing about that name
+    bool has_tensor(const std::string & name) const;
+
     const struct ggml_tensor * check_tensor_dims(
             const std::string & name,
             const std::vector<int64_t> & ne,

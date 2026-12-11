@@ -26,6 +26,9 @@ enum llama_loop_carry {
     LLAMA_LOOP_CARRY_NONE  = 0, // each pass continues from the state the pass before it left behind
     LLAMA_LOOP_CARRY_FIXED = 1, // each pass restarts from the state entering the core, moved a fixed step towards
                                 // the state the pass before it left behind; needs no weights of its own
+    LLAMA_LOOP_CARRY_FLAT  = 2, // each pass restarts from a state the model builds out of the state entering the
+                                // core and the state the pass before it left, then folds passes into each other
+                                // again at set points inside the core; the file names those weights blk.*.loop_*
 };
 
 enum llama_expert_gating_func_type {
@@ -103,9 +106,10 @@ struct llama_hparams {
         bool     skip_final_norm = false; // the passes before the last one skip the final norm
 
         // what the passes hand to the next one, and how far: see llama_loop_carry. the graph reaches the state
-        // it carries through the pass boundaries of its walk (is_trunk_pass_start / is_trunk_pass_end)
+        // it carries through the pass boundaries of its walk (is_pass_entry / is_pass_exit)
         enum llama_loop_carry carry = LLAMA_LOOP_CARRY_NONE;
-        float    carry_gain = 0.0f;
+        float    carry_gain = 0.0f; // how far a parameter-free carry moves; a carry with weights of its own has none
+        uint32_t carry_rows = 0;    // how many passes and horizons a weighted carry's gate banks hold
 
         // the visit map: cache slot il runs the stored layer slot_phys[il], itself when nothing repeats
         std::array<uint32_t, LLAMA_MAX_LAYERS> slot_phys = {};
@@ -641,6 +645,9 @@ struct llama_hparams {
     // names a slot per pass restarts at its slots instead of at a core boundary
     bool is_pass_entry(uint32_t step) const;
     bool is_pass_exit(uint32_t step) const;
+
+    // which pass of the core a trunk step runs: 0 for the pass a file's own layers run, 1 for the pass after it
+    uint32_t loop_pass(uint32_t step) const;
 
     // say what the loop carries between its passes. the geometry has to be loaded first: a carry needs passes
     // to carry between, and only a loop that names its core has a place to restart every pass at

@@ -694,6 +694,27 @@ struct llama_layer {
     struct ggml_tensor * loop_ctrl_gain[LOOP_CTRL_COUNT]   = {};
     struct ggml_tensor * loop_ctrl_forget[LOOP_CTRL_COUNT] = {};
 
+    // a carried loop rebuilds the state a pass starts from and folds the passes into each other again at set
+    // points inside the core. both stages read a gate as a base plus a bank per pass and per horizon: [0] is
+    // the base, [1] the bank the pass index picks, [2] the bank the passes still to run pick. the entry is
+    // stored at the layer the core starts at, a mixer at the core layer it runs before
+    struct {
+        struct ggml_tensor * lowrank_a;
+        struct ggml_tensor * lowrank_b;
+        struct ggml_tensor * norm_prev;   // the state the pass before this one left
+        struct ggml_tensor * norm_anchor; // the state that entered the core
+        struct ggml_tensor * g_state[3];  // how far to move towards the previous pass's state
+        struct ggml_tensor * g_mix[3];    // how much of the low-rank branch to add
+    } loop_entry;
+
+    struct {
+        struct ggml_tensor * lowrank_a;
+        struct ggml_tensor * lowrank_b;
+        struct ggml_tensor * norm;
+        struct ggml_tensor * kappa[3];    // the stream is rescaled by 1 + kappa
+        struct ggml_tensor * gamma[3];    // how much of the low-rank branch to add
+    } loop_mixer;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;

@@ -199,8 +199,20 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
 
         float gain = 0.0f;
-        if (carry != LLAMA_LOOP_CARRY_NONE) {
-            ml.get_key(LLM_KV_LOOP_CARRY_GAIN, gain); // a carry that moves has to say how far
+        if (carry == LLAMA_LOOP_CARRY_FIXED) {
+            ml.get_key(LLM_KV_LOOP_CARRY_GAIN, gain); // a carry with no weights of its own has to say how far
+        } else if (carry != LLAMA_LOOP_CARRY_NONE) {
+            // a carry that brings weights says how wide its low-rank branches are and how many passes and
+            // horizons their gates bank. the tensors it stores have to agree, which loading checks
+            ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop.gate_rank);
+            ml.get_key(LLM_KV_LOOP_BANK_ROWS, hparams.loop.carry_rows);
+
+            if (!hparams.loop.gate_rank || !hparams.loop.carry_rows) {
+                throw std::runtime_error(format(
+                    "qwen4exp: a %s carry needs a %s and a %s above zero",
+                    carry_kind.c_str(), ml.llm_kv(LLM_KV_LOOP_GATE_RANK).c_str(),
+                    ml.llm_kv(LLM_KV_LOOP_BANK_ROWS).c_str()));
+            }
         }
 
         hparams.set_loop_carry(carry, gain);
@@ -354,6 +366,60 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         load_block(il, il, trunk_flags);
     }
 
+    // a carried loop says which of its core layers fold the passes into each other by naming their mixers, and
+    // hangs the stage that starts a pass off the layer the core starts at. a carry the file names but does not
+    // store is missing tensors here; tensors stored for a carry it does not name are never created, and
+    // loading rejects either
+    if (hparams.loop.carry == LLAMA_LOOP_CARRY_FLAT) {
+        const int64_t rank = hparams.loop.gate_rank;
+        const int64_t rows = hparams.loop.carry_rows;
+
+        for (int il = (int) hparams.loop.core_start; il < (int) hparams.loop.core_end; ++il) {
+            if (!ml.has_tensor(tn(LLM_TENSOR_LOOP_MIX_A, "weight", il))) {
+                continue;
+            }
+
+            auto & mix = layers[il].loop_mixer;
+
+            mix.lowrank_a = create_tensor(tn(LLM_TENSOR_LOOP_MIX_A,    "weight", il), { hc_dim, rank },     trunk_flags);
+            mix.lowrank_b = create_tensor(tn(LLM_TENSOR_LOOP_MIX_B,    "weight", il), { rank, hc_dim },     trunk_flags);
+            mix.norm      = create_tensor(tn(LLM_TENSOR_LOOP_MIX_NORM, "weight", il), { n_embd, hc },       trunk_flags);
+
+            mix.kappa[0]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_KAPPA,      "weight", il), { n_embd, hc },       trunk_flags);
+            mix.kappa[1]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_KAPPA_PASS, "weight", il), { n_embd, hc, rows }, trunk_flags);
+            mix.kappa[2]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_KAPPA_REM,  "weight", il), { n_embd, hc, rows }, trunk_flags);
+
+            mix.gamma[0]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_GAMMA,      "weight", il), { n_embd, hc },       trunk_flags);
+            mix.gamma[1]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_GAMMA_PASS, "weight", il), { n_embd, hc, rows }, trunk_flags);
+            mix.gamma[2]  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_GAMMA_REM,  "weight", il), { n_embd, hc, rows }, trunk_flags);
+        }
+
+        auto & entry = layers[hparams.loop.core_start].loop_entry;
+
+        entry.lowrank_a   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_A, "weight", hparams.loop.core_start),
+                { 2*hc_dim, rank }, trunk_flags);
+        entry.lowrank_b   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_B, "weight", hparams.loop.core_start),
+                { rank, hc_dim }, trunk_flags);
+        entry.norm_prev   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_S, "weight", hparams.loop.core_start),
+                { n_embd, hc }, trunk_flags);
+        entry.norm_anchor = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_A, "weight", hparams.loop.core_start),
+                { n_embd, hc }, trunk_flags);
+
+        entry.g_state[0]  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_STATE_BASE,      "weight", hparams.loop.core_start),
+                { n_embd, hc }, trunk_flags);
+        entry.g_state[1]  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_STATE_PASS, "weight", hparams.loop.core_start),
+                { n_embd, hc, rows }, trunk_flags);
+        entry.g_state[2]  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_STATE_REM,  "weight", hparams.loop.core_start),
+                { n_embd, hc, rows }, trunk_flags);
+
+        entry.g_mix[0]    = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_MIX_BASE,      "weight", hparams.loop.core_start),
+                { n_embd, hc }, trunk_flags);
+        entry.g_mix[1]    = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_MIX_PASS, "weight", hparams.loop.core_start),
+                { n_embd, hc, rows }, trunk_flags);
+        entry.g_mix[2]    = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_G_MIX_REM,  "weight", hparams.loop.core_start),
+                { n_embd, hc, rows }, trunk_flags);
+    }
+
     // the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream. a loop
     // moves its slot to after the trunk's, but not the block its tensors are named by
     for (uint32_t i = 0; i < hparams.n_layer_nextn; ++i) {
@@ -496,6 +562,133 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+// a carry's gate for one pass: its base plus the row each of its banks picks, one by the pass and one by the
+// passes still to run. the banks are [n_embd, hc, rows]; a run longer than a bank clamps to its last row, the
+// way the checkpoints were trained to be read
+static ggml_tensor * carry_gate(
+        ggml_context * ctx,
+        ggml_tensor *  base,
+        ggml_tensor *  pass,
+        ggml_tensor *  rem,
+        uint32_t       ip,
+        uint32_t       ir,
+        bool           tanh) {
+    const int64_t n_embd = base->ne[0];
+    const int64_t hc     = base->ne[1];
+    const int64_t rows   = pass->ne[2];
+
+    // a run over more passes than a bank holds clamps to its last row, the way these checkpoints are read
+    const int64_t slot_p = ip < (uint32_t) rows ? (int64_t) ip : rows - 1;
+    const int64_t slot_r = ir < (uint32_t) rows ? (int64_t) ir : rows - 1;
+
+    ggml_tensor * g = ggml_add(ctx, base,
+            ggml_view_3d(ctx, pass, n_embd, hc, 1, pass->nb[1], pass->nb[2], slot_p * pass->nb[2]));
+    g = ggml_add(ctx, g,
+            ggml_view_3d(ctx, rem, n_embd, hc, 1, rem->nb[1], rem->nb[2], slot_r * rem->nb[2]));
+
+    return tanh ? ggml_tanh(ctx, g) : g;
+}
+
+// the RMS of each stream of a wide residual: [n_embd, hc, nt] -> [1, hc, nt]
+static ggml_tensor * carry_rms(ggml_context * ctx, ggml_tensor * x) {
+    ggml_tensor * r = ggml_sum_rows(ctx, ggml_mul(ctx, x, x));
+
+    return ggml_sqrt(ctx, ggml_scale(ctx, r, 1.0f / (float) x->ne[0]));
+}
+
+// move each stream of src to the RMS of ref: what keeps a state a deeper pass wrote the size the trunk's own
+// weights expect. the eps of the norm itself is the trunk's, the one the state is normalised against
+static ggml_tensor * carry_rms_match(ggml_context * ctx, ggml_tensor * src, ggml_tensor * ref, float eps) {
+    return ggml_mul(ctx, ggml_rms_norm(ctx, src, eps), carry_rms(ctx, ref));
+}
+
+// rmsnorm with a zero-centered weight, x / rms(x) * (1 + w): the checkpoints store these weights centered on
+// zero, so the 1 is applied here rather than folded into the file
+static ggml_tensor * carry_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, float eps) {
+    ggml_tensor * xn = ggml_rms_norm(ctx, x, eps);
+
+    return ggml_add(ctx, ggml_mul(ctx, xn, w), xn);
+}
+
+// the low-rank branch both carry stages write through: A reads the wide stream, B writes one back out
+static ggml_tensor * carry_lowrank(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b, ggml_tensor * in) {
+    const int64_t n_embd = in->ne[0];
+    const int64_t hc     = in->ne[1];
+    const int64_t nt     = in->ne[2];
+
+    ggml_tensor * lo = ggml_mul_mat(ctx, a, ggml_view_2d(ctx, in, n_embd*hc, nt, in->nb[2], 0));
+    lo               = ggml_mul_mat(ctx, b, lo);
+
+    return ggml_reshape_3d(ctx, lo, n_embd, hc, nt);
+}
+
+// start an extra pass off: the state that entered the core, opened onto the state the pass before it left, plus
+// a low-rank branch read out of both. every term is RMS-matched back to the anchor, so a deeper pass cannot walk
+// the residual off the scale the trunk was trained on
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_entry(
+        ggml_tensor * anchor,
+        ggml_tensor * prev,
+        int           il,
+        uint32_t      ip,
+        uint32_t      ir) {
+    const auto & w = model.layers[il].loop_entry;
+
+    const int64_t n_embd = anchor->ne[0];
+    const int64_t hc     = anchor->ne[1];
+    const int64_t nt     = anchor->ne[2];
+    const float   eps    = hparams.f_norm_rms_eps;
+
+    ggml_tensor * ns = carry_norm(ctx0, prev,   w.norm_prev,   eps);
+    ggml_tensor * na = carry_norm(ctx0, anchor, w.norm_anchor, eps);
+
+    ggml_tensor * s_hat = carry_rms_match(ctx0, ns, anchor, eps);
+
+    ggml_tensor * cat = ggml_concat(ctx0,
+            ggml_view_2d(ctx0, ns, n_embd*hc, nt, ns->nb[2], 0),
+            ggml_view_2d(ctx0, na, n_embd*hc, nt, na->nb[2], 0), 0);
+
+    ggml_tensor * delta = ggml_mul_mat(ctx0, w.lowrank_b, ggml_mul_mat(ctx0, w.lowrank_a, cat));
+    delta               = ggml_reshape_3d(ctx0, delta, n_embd, hc, nt);
+    delta               = carry_rms_match(ctx0, delta, anchor, eps);
+
+    ggml_tensor * g_state = carry_gate(ctx0, w.g_state[0], w.g_state[1], w.g_state[2], ip, ir, true);
+    ggml_tensor * g_mix   = carry_gate(ctx0, w.g_mix[0],   w.g_mix[1],   w.g_mix[2],   ip, ir, false);
+
+    ggml_tensor * out = ggml_add(ctx0,
+            ggml_add(ctx0, anchor, ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), g_state)),
+            ggml_mul(ctx0, delta, g_mix));
+    cb(out, "hc_carry_entry", il);
+
+    return out;
+}
+
+// fold the pass before into this one at a point inside the core: the state the previous pass left, read through
+// this layer's norm, becomes a low-rank branch added to the stream, which the file's kappa rescales
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_mixer(
+        ggml_tensor * x,
+        ggml_tensor * prev,
+        int           il,
+        uint32_t      ip,
+        uint32_t      ir) {
+    const auto & w = model.layers[il].loop_mixer;
+
+    const float eps = hparams.f_norm_rms_eps;
+
+    ggml_tensor * delta = carry_lowrank(ctx0, w.lowrank_a, w.lowrank_b, carry_norm(ctx0, prev, w.norm, eps));
+    delta               = carry_rms_match(ctx0, delta, x, eps);
+
+    ggml_tensor * kappa = carry_gate(ctx0, w.kappa[0], w.kappa[1], w.kappa[2], ip, ir, false);
+    ggml_tensor * gamma = carry_gate(ctx0, w.gamma[0], w.gamma[1], w.gamma[2], ip, ir, false);
+
+    // the stream is rescaled by (1 + kappa), written as kappa*x + x because a graph has no constant to add
+    ggml_tensor * out = ggml_add(ctx0,
+            ggml_add(ctx0, x, ggml_mul(ctx0, x, kappa)),
+            ggml_mul(ctx0, delta, gamma));
+    cb(out, "hc_carry_mix", il);
+
+    return out;
+}
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -561,10 +754,37 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             } else {
                 GGML_ASSERT(hc_prev_exit != nullptr);
 
-                res_hc = ggml_add(ctx0, hc_anchor,
-                        ggml_scale(ctx0, ggml_sub(ctx0, hc_prev_exit, hc_anchor), hparams.loop.carry_gain));
+                // the pass that is starting and the passes left after it: what the gates of a carry with weights
+                // pick their banks by
+                const uint32_t ip = hparams.loop_pass(istep) - 1;
+                const uint32_t ir = hparams.loop.passes - 1 - hparams.loop_pass(istep);
+
+                switch (hparams.loop.carry) {
+                    case LLAMA_LOOP_CARRY_FIXED:
+                        res_hc = ggml_add(ctx0, hc_anchor,
+                                ggml_scale(ctx0, ggml_sub(ctx0, hc_prev_exit, hc_anchor), hparams.loop.carry_gain));
+                        break;
+                    case LLAMA_LOOP_CARRY_FLAT:
+                        res_hc = build_loop_entry(hc_anchor, hc_prev_exit, il, ip, ir);
+                        break;
+                    default:
+                        GGML_ABORT("%s: carry kind %d has no maths in this model\n", __func__,
+                                (int) hparams.loop.carry);
+                }
                 cb(res_hc, "hc_carry", il);
             }
+        }
+
+        // a carried loop folds the pass before it into this one at the core layers the file named, before those
+        // layers run. the pass the file stores runs alone: what it left is the state the passes after it fold in,
+        // not one to fold itself
+        if (model.layers[il].loop_mixer.lowrank_a && hparams.loop_pass(istep) > 0) {
+            GGML_ASSERT(hc_prev_exit != nullptr);
+
+            const uint32_t ip = hparams.loop_pass(istep) - 1;
+            const uint32_t ir = hparams.loop.passes - 1 - hparams.loop_pass(istep);
+
+            res_hc = build_loop_mixer(res_hc, hc_prev_exit, il, ip, ir);
         }
 
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {

@@ -260,6 +260,44 @@ struct kv_writer {
     }
 };
 
+// a carried loop states its own shape in the tensors the file names: the stage that starts a pass off hangs off
+// the layer the core starts at, the folds that mix passes hang off the core layers they run after. the names are
+// a fact standard of the carriers published outside this repo, so the fixture declares them and the model has to
+// create exactly those
+static std::vector<std::pair<std::string, std::vector<int64_t>>> qwen4exp_carry_decls(
+        int entry_layer, int mixer_layer, int64_t n_embd, int64_t hc, int64_t rank, int64_t rows) {
+    const int64_t stream = hc * n_embd;
+
+    std::vector<std::pair<std::string, std::vector<int64_t>>> decls = {
+        { "loop_entry_entry_a",       { 2*stream, rank } },
+        { "loop_entry_entry_b",       { rank, stream } },
+        { "loop_entry_norm_s",        { n_embd, hc } },
+        { "loop_entry_norm_a",        { n_embd, hc } },
+        { "loop_entry_g_state_base",  { n_embd, hc } },
+        { "loop_entry_g_mix_base",    { n_embd, hc } },
+        { "loop_mix_a",               { stream, rank } },
+        { "loop_mix_b",               { rank, stream } },
+        { "loop_norm",                { n_embd, hc } },
+        { "loop_delta_kappa",         { n_embd, hc } },
+        { "loop_gamma",               { n_embd, hc } },
+    };
+
+    for (const char * bank : { "_pass", "_rem" }) {
+        for (const char * gate : { "loop_entry_g_state", "loop_entry_g_mix",
+                                   "loop_dkappa", "loop_gamma" }) {
+            decls.push_back({ std::string(gate) + bank, { n_embd, hc, rows } });
+        }
+    }
+
+    for (auto & decl : decls) {
+        const bool entry = decl.first.rfind("loop_entry_", 0) == 0;
+        decl.first = "blk." + std::to_string(entry ? entry_layer : mixer_layer) + "." + decl.first + ".weight";
+    }
+
+    return decls;
+}
+
+
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
@@ -619,10 +657,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
         ms.add_kv(LLM_KV_LOOP_END,   uint32_t(3));
         ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
-        // each pass after the first starts from the state that entered the core, moved a fixed step towards the
-        // state the pass before it left: carry weights of none, so the pass count is the whole choice
-        ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "fixed");
-        ms.add_kv(LLM_KV_LOOP_CARRY_GAIN, 0.5f);
+        // each pass after the first starts from a state the carry builds out of the state that entered the core
+        // and the state the pass before it left: the carry brings its own weights, so the file has to name them
+        // and say how wide its branches are and how many passes and horizons its gates bank
+        ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "flat");
+        ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
+        ms.add_kv(LLM_KV_LOOP_BANK_ROWS,  uint32_t(3));
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
@@ -983,6 +1023,21 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
     }
+
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        // a carried loop states its shape in the tensors the file names: the model reads the widths of its
+        // branches back from them, so the fixture has to declare them
+        for (const auto & decl : qwen4exp_carry_decls(1, 2, n_embd, 4, 8, 3)) {
+            ggml_tensor t;
+            memset(&t, 0, sizeof(ggml_tensor));
+            t.type = GGML_TYPE_F32;
+            for (size_t d = 0; d < decl.second.size(); ++d) {
+                t.ne[d] = decl.second[d];
+            }
+            ggml_format_name(&t, "%s", decl.first.c_str());
+            gguf_add_tensor(ms.gguf_ctx, &t);
+        }
+    }
     return ret;
 }
 
@@ -1018,6 +1073,16 @@ static void check_saved_layers(const std::string & path, const llm_arch arch, co
     }
     if (get_u32(LLM_KV_NEXTN_PREDICT_LAYERS) != (uint32_t) llama_model_n_layer_nextn(model)) {
         throw std::runtime_error("the saved model lost the number of nextn layers");
+    }
+
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        // the carry's tensor names are a fact standard of the carriers published outside this repo: a model
+        // asking for names of its own loads its fixtures and loads nothing a real carrier can feed it
+        for (const auto & decl : qwen4exp_carry_decls(1, 2, llama_model_n_embd(model), 4, 8, 3)) {
+            if (gguf_find_tensor(gguf.get(), decl.first.c_str()) < 0) {
+                throw std::runtime_error(string_format("the saved model has no %s", decl.first.c_str()));
+            }
+        }
     }
 }
 

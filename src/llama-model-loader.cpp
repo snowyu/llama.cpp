@@ -965,6 +965,15 @@ struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string &
     return tensor;
 }
 
+bool llama_model_loader::has_tensor(const std::string & name) const {
+    if (weights_map.count(name)) {
+        return true;
+    }
+
+    // a model built from a metadata context declares its tensors without holding them
+    return gguf_find_tensor(metadata, name.c_str()) >= 0;
+}
+
 const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         const std::string & name,
         const std::vector<int64_t> & ne,

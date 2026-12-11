@@ -253,7 +253,11 @@ void llama_model_saver::add_kv_from_model() {
         // model whose passes run on without ever reading the pass before them
         if (hparams.loop.carry != LLAMA_LOOP_CARRY_NONE) {
             add_kv(LLM_KV_LOOP_CARRY_KIND,      llama_loop_carry_name(hparams.loop.carry));
-            add_kv(LLM_KV_LOOP_CARRY_GAIN,      hparams.loop.carry_gain);
+            if (hparams.loop.carry == LLAMA_LOOP_CARRY_FIXED) {
+                add_kv(LLM_KV_LOOP_CARRY_GAIN,  hparams.loop.carry_gain);
+            } else {
+                add_kv(LLM_KV_LOOP_BANK_ROWS,   hparams.loop.carry_rows);
+            }
         }
     }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
