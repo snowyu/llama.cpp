@@ -1,6 +1,7 @@
 // geometry of looped (recurrent-depth) models: which stored layer a cache slot runs, how many layers
 // hold weights, and how many layers a file has to describe. no model file is needed.
 #include "llama-hparams.h"
+#include "llama-arch.h"
 
 #include <cmath>
 #include <cstdio>
@@ -596,6 +597,44 @@ int main() {
         h.set_loop_slots(2, 2);
         h.set_loop_carry(LLAMA_LOOP_CARRY_FIXED, 0.5f);
     });
+
+    // an `attn` carrier is a file somebody else made, so the names its tensors live under are the contract.
+    // the flat family is locked end to end by the qwen4exp fixture in test-llama-archs; this locks the attn
+    // family, which a fixture cannot hold alongside it (a model asks for the tensors of the carry it runs).
+    // the two families are deliberately not spelled alike: an attn carry opens a fold with g_open / g_state and
+    // a base gamma, a flat one with g_state and a kappa, and the entry side spells bases with `_base` while the
+    // mixer side does not.
+    struct { llm_tensor tensor; int bid; const char * name; } attn_names[] = {
+        { LLM_TENSOR_LOOP_ENTRY_G_OPEN_BASE,   12, "blk.12.loop_entry_g_open_base.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_G_OPEN_PASS,   12, "blk.12.loop_entry_g_open_pass.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_G_OPEN_REM,    12, "blk.12.loop_entry_g_open_rem.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_QUERY,         12, "blk.12.loop_entry_q_proj.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_KEY,           12, "blk.12.loop_entry_k_proj.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_Q_PASS_EMB,    12, "blk.12.loop_entry_q_pass_emb.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_Q_REM_EMB,     12, "blk.12.loop_entry_q_rem_emb.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_SLOT_BIAS,     12, "blk.12.loop_entry_slot_bias.weight" },
+        { LLM_TENSOR_LOOP_ENTRY_FIRST_BIAS,    12, "blk.12.loop_entry_anchor_logit_bias.weight" },
+        { LLM_TENSOR_LOOP_MIX_G_STATE_BASE,    15, "blk.15.loop_g_state_base.weight" },
+        { LLM_TENSOR_LOOP_MIX_G_STATE_PASS,    15, "blk.15.loop_g_state_pass.weight" },
+        { LLM_TENSOR_LOOP_MIX_G_STATE_REM,     15, "blk.15.loop_g_state_rem.weight" },
+        { LLM_TENSOR_LOOP_MIX_GAMMA_BASE,      15, "blk.15.loop_gamma_base.weight" },
+        { LLM_TENSOR_LOOP_MIX_QUERY,           15, "blk.15.loop_q_proj.weight" },
+        { LLM_TENSOR_LOOP_MIX_KEY,             15, "blk.15.loop_k_proj.weight" },
+        { LLM_TENSOR_LOOP_MIX_Q_PASS_EMB,      15, "blk.15.loop_q_pass_emb.weight" },
+        { LLM_TENSOR_LOOP_MIX_Q_REM_EMB,       15, "blk.15.loop_q_rem_emb.weight" },
+        { LLM_TENSOR_LOOP_MIX_SLOT_BIAS,       15, "blk.15.loop_slot_bias.weight" },
+        { LLM_TENSOR_LOOP_MIX_FIRST_BIAS,      15, "blk.15.loop_self_logit_bias.weight" },
+    };
+
+    for (const auto & w : attn_names) {
+        const std::string got = LLM_TN(LLM_ARCH_QWEN4EXP)(w.tensor, "weight", w.bid).str();
+        if (got != w.name) {
+            throw std::runtime_error(std::string("a carrier writes its tensors under the names it wrote: ") +
+                    "expected " + w.name + ", the table says " + got);
+        }
+    }
+    printf("%-40s | %zu names\n", "attn carry tensor names",
+            sizeof(attn_names) / sizeof(attn_names[0]));
 
     return 0;
 }
