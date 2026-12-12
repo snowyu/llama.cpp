@@ -446,6 +446,31 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
+
+    static const std::regex pattern_lora_gate("blk\\.\\d*\\.[a-z_0-9]+\\.lora_(pass|rem)");
+    if (std::regex_match(tensor_name, pattern_lora_gate)) {
+        // the gate banks are rank-short and only ever read whole rows: replicate them
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
+    static const std::regex pattern_lora_a("blk\\.\\d*\\.[a-z_0-9]+\\.lora_a");
+    static const std::regex pattern_lora_b("blk\\.\\d*\\.[a-z_0-9]+\\.lora_b");
+    if (std::regex_match(tensor_name, pattern_lora_a) || std::regex_match(tensor_name, pattern_lora_b)) {
+        // a branch reads the same input and is added to the same output as the linear it adapts, so each
+        //     side of the branch takes that weight's slices on the matching side of the split
+        const bool is_a = tensor_name.back() == 'a';
+        const std::string base_name = tensor_name.substr(0, tensor_name.size() - 7) + ".weight";
+        const ggml_tensor * base = ud->model->get_tensor(base_name.c_str());
+        GGML_ASSERT(base != nullptr);
+        const ggml_backend_meta_split_state bs = llama_meta_device_get_split_state(base, userdata);
+        const ggml_backend_meta_split_axis want = is_a ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_1;
+        if (bs.axis == want || bs.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL || bs.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+            GGML_ASSERT(is_a ? base->ne[0] == tensor->ne[0] : base->ne[1] == tensor->ne[1]);
+            return bs;
+        }
+        // the split is on the other side of the base weight, so this side of the branch is whole on every
+        //     device and the delta comes out the way the linear's own output does
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
