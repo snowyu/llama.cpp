@@ -218,6 +218,16 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
 
         hparams.set_loop_carry(carry, gain);
     }
+
+    // a loop can also adapt what its passes run: low-rank branches over the trunk's own linears, priced by
+    // this alpha over their rank. a file with branches has to name it; loading refuses branches it cannot price
+    float lora_alpha = 0.0f;
+    if (ml.get_key(LLM_KV_LOOP_LORA_ALPHA, lora_alpha, false)) {
+        if (lora_alpha <= 0.0f) {
+            throw std::runtime_error(format("qwen4exp: %s has to be above zero", ml.llm_kv(LLM_KV_LOOP_LORA_ALPHA).c_str()));
+        }
+        hparams.loop.lora_alpha = lora_alpha;
+    }
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -226,6 +236,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t hc_lr  = hparams.hc_low_rank;
+
+    // what the per-pass branches of the file hold: their shared rank, and whether the file has any at all
+    int64_t lora_rank = 0;
+    bool    lora_any  = false;
 
     const auto nf = nextn_flags(ml, LLM_TENSOR_HC_ATTN_NORM);
     const int trunk_flags = nf.trunk;
@@ -302,6 +316,81 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             }
         };
 
+        // a loop can also adapt what its passes run: a low-rank branch over one of the layer's own linears,
+        // named after the tensor it adapts and priced by the file's alpha. a branch exists only where the
+        // linear it adapts does; its gate banks, which the pass that entered the layer and the passes still
+        // left pick, exist only where the core runs the layer again. every branch of a file shares one rank
+        const auto create_lora = [&](bool has_linear, llm_tensor base, struct llama_layer_lora & lora, int lifile,
+                int64_t n_in, int64_t n_out) {
+            if (!has_linear) {
+                return;
+            }
+
+            const std::string a_name = tn(base, "lora_a", lifile).str();
+            if (!ml.has_tensor(a_name)) {
+                if (ml.has_tensor(tn(base, "lora_pass", lifile).str())) {
+                    throw std::runtime_error(format("%s gates a branch the file does not store",
+                            tn(base, "lora_pass", lifile).str().c_str()));
+                }
+                return;
+            }
+
+            int64_t ne[GGML_MAX_DIMS];
+            if (!ml.get_tensor_dims(a_name, ne)) {
+                GGML_ABORT("missing dims for an existing tensor %s", a_name.c_str());
+            }
+
+            const int64_t rank = ne[1];
+            if (lora_rank && rank != lora_rank) {
+                throw std::runtime_error(format("%s has rank %" PRId64 ", the file's other branches have %" PRId64,
+                        a_name.c_str(), rank, lora_rank));
+            }
+            lora_rank = rank;
+            lora_any  = true;
+
+            lora.a = create_tensor(tn(base, "lora_a", lifile), { n_in, rank }, 0);
+            lora.b = create_tensor(tn(base, "lora_b", lifile), { rank, n_out }, 0);
+
+            const auto lora_f32 = [&](const struct ggml_tensor * t) {
+                if (t->type != GGML_TYPE_F32) {
+                    throw std::runtime_error(format("%s must be F32", t->name));
+                }
+            };
+
+            lora_f32(lora.a);
+            lora_f32(lora.b);
+
+            const bool has_gates = ml.has_tensor(tn(base, "lora_pass", lifile).str());
+            const bool is_core   = hparams.loop.passes > 1
+                && lifile >= (int) hparams.loop.core_start && lifile < (int) hparams.loop.core_end;
+
+            if (has_gates != is_core) {
+                throw std::runtime_error(format(
+                        "qwen4exp: the branch on %s %s", a_name.c_str(),
+                        has_gates ? "carries gate banks for a layer the core never runs again"
+                                  : "in the loop core has no gate banks to run it per pass"));
+            }
+
+            if (!has_gates) {
+                return;
+            }
+
+            if (!ml.get_tensor_dims(tn(base, "lora_pass", lifile).str(), ne)) {
+                GGML_ABORT("missing dims for an existing tensor %s", tn(base, "lora_pass", lifile).str().c_str());
+            }
+
+            if (ne[0] != rank || ne[1] < 1) {
+                throw std::runtime_error(format("%s is [" PRId64 ", " PRId64 "], not [" PRId64 ", rows]",
+                        tn(base, "lora_pass", lifile).str().c_str(), ne[0], ne[1], rank));
+            }
+
+            lora.gate_pass = create_tensor(tn(base, "lora_pass", lifile), { rank, ne[1] }, 0);
+            lora.gate_rem  = create_tensor(tn(base, "lora_rem",  lifile), { rank, ne[1] }, 0);
+
+            lora_f32(lora.gate_pass);
+            lora_f32(lora.gate_rem);
+        };
+
         // two HC modules per layer: before the token mixer, before the MoE
         layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", ifile), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
         layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", ifile), { hc_lr, hc_dim }, flags);
@@ -325,6 +414,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", ifile), { n_embd, idx_dim }, flags);
             layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", ifile), { idx_dim }, flags);
             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", ifile), { idx_dim }, flags);
+
+            // wq holds [q|gate] per head, so its branch adapts the pair as one
+            create_lora(layer.wq != nullptr, LLM_TENSOR_ATTN_Q,   layer.lora_wq, ifile, n_embd, n_embd_head_k * n_head * 2);
+            create_lora(layer.wk != nullptr, LLM_TENSOR_ATTN_K,   layer.lora_wk, ifile, n_embd, n_embd_k_gqa);
+            create_lora(layer.wv != nullptr, LLM_TENSOR_ATTN_V,   layer.lora_wv, ifile, n_embd, n_embd_v_gqa);
+            create_lora(layer.wo != nullptr, LLM_TENSOR_ATTN_OUT, layer.lora_wo, ifile, n_embd_head_k * n_head, n_embd);
         } else {
             create_merged(LLM_TENSOR_ATTN_QKV_GATE, LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE, n_embd, key_dim * 2 + value_dim, value_dim,
                     layer.wqkv_z, layer.wqkv, layer.wqkv_gate);
@@ -335,6 +430,21 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                     layer.ssm_beta_alpha_cat, layer.ssm_beta, layer.ssm_alpha);
             layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", ifile), { head_v_dim }, flags);
             layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", ifile), { value_dim, n_embd }, flags);
+
+            // branches are per module even when the converter merged the module pair: the graph joins a merged
+            // pair's two branches into one delta, so a half-merged pair is a file that cannot run
+            create_lora(layer.wqkv != nullptr || layer.wqkv_z != nullptr, LLM_TENSOR_ATTN_QKV,  layer.lora_wqkv,      ifile, n_embd, conv_dim);
+            create_lora(layer.wqkv_gate != nullptr || layer.wqkv_z != nullptr, LLM_TENSOR_ATTN_GATE, layer.lora_wqkv_gate, ifile, n_embd, value_dim);
+            create_lora(layer.ssm_beta != nullptr || layer.ssm_beta_alpha_cat != nullptr, LLM_TENSOR_SSM_BETA,  layer.lora_ssm_beta,  ifile, n_embd, n_v_heads);
+            create_lora(layer.ssm_alpha != nullptr || layer.ssm_beta_alpha_cat != nullptr, LLM_TENSOR_SSM_ALPHA, layer.lora_ssm_alpha, ifile, n_embd, n_v_heads);
+            create_lora(layer.ssm_out != nullptr, LLM_TENSOR_SSM_OUT, layer.lora_ssm_out, ifile, value_dim, n_embd);
+
+            if ((layer.wqkv_z != nullptr &&
+                    (layer.lora_wqkv.a != nullptr) != (layer.lora_wqkv_gate.a != nullptr)) ||
+                (layer.ssm_beta_alpha_cat != nullptr &&
+                    (layer.lora_ssm_beta.a != nullptr) != (layer.lora_ssm_alpha.a != nullptr))) {
+                throw std::runtime_error(format("qwen4exp: blk.%d's merged pairs need both of their branches or neither", ifile));
+            }
         }
 
         if (hparams.is_ple(slot)) {
@@ -361,10 +471,27 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", ifile), { n_embd, n_ff_shexp }, flags);
         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", ifile), { n_embd, n_ff_shexp }, flags);
         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", ifile), { n_ff_shexp, n_embd }, flags);
+
+        create_lora(layer.ffn_gate_inp != nullptr, LLM_TENSOR_FFN_GATE_INP,  layer.lora_ffn_gate_inp,  ifile, n_embd, n_expert);
+        create_lora(layer.ffn_gate_shexp != nullptr, LLM_TENSOR_FFN_GATE_SHEXP, layer.lora_ffn_gate_shexp, ifile, n_embd, n_ff_shexp);
+        create_lora(layer.ffn_up_shexp != nullptr, LLM_TENSOR_FFN_UP_SHEXP,   layer.lora_ffn_up_shexp,   ifile, n_embd, n_ff_shexp);
+        create_lora(layer.ffn_down_shexp != nullptr, LLM_TENSOR_FFN_DOWN_SHEXP, layer.lora_ffn_down_shexp, ifile, n_ff_shexp, n_embd);
     };
 
     for (int il = 0; il < (int) hparams.n_layer_main(); ++il) {
         load_block(il, il, trunk_flags);
+    }
+
+    // branches exist to be run by the extra passes of a loop: a file that stores them without the loop they
+    // price or the alpha they scale by loads nothing
+    if (lora_any) {
+        if (hparams.loop.passes < 2) {
+            throw std::runtime_error("qwen4exp: the file stores per-pass branches for a loop it does not run");
+        }
+        if (hparams.loop.lora_alpha <= 0.0f) {
+            throw std::runtime_error(format("qwen4exp: the file stores per-pass branches but no %s to price them",
+                    ml.llm_kv(LLM_KV_LOOP_LORA_ALPHA).c_str()));
+        }
     }
 
     // a carried loop says which of its core layers fold the passes into each other by naming their mixers, and
@@ -1169,6 +1296,12 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     if (model.layers[il].wqkv_z) {
         // qkv and z read the same input: one matmul, then the qkv rows and the z rows
         ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
+        if (model.layers[il].lora_wqkv.a) {
+            // the merged matmul runs both modules at once: the two branches join it as one delta
+            qkvz = ggml_add(ctx0, qkvz, ggml_concat(ctx0,
+                    build_loop_lora(model.layers[il].lora_wqkv,      input, il),
+                    build_loop_lora(model.layers[il].lora_wqkv_gate, input, il), 0));
+        }
         cb(qkvz, "linear_attn_qkvz", il);
 
         const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
@@ -1184,10 +1317,16 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     }
 
     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
+    if (model.layers[il].lora_wqkv.a) {
+        qkv_mixed = ggml_add(ctx0, qkv_mixed, build_loop_lora(model.layers[il].lora_wqkv, input, il));
+    }
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
+    if (model.layers[il].lora_wqkv_gate.a) {
+        z = ggml_add(ctx0, z, build_loop_lora(model.layers[il].lora_wqkv_gate, input, il));
+    }
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -1677,10 +1816,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
-    cb(cur, "attn_gated", il);
+    ggml_tensor * attn_gated = ggml_mul(ctx0, cur, gate_sigmoid);
+    cb(attn_gated, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur);
+    cur = build_lora_mm(model.layers[il].wo, attn_gated);
+    if (model.layers[il].lora_wo.a) {
+        cur = ggml_add(ctx0, cur, build_loop_lora(model.layers[il].lora_wo, attn_gated, il));
+    }
     cb(cur, "attn_output", il);
 
     return cur;
@@ -1714,6 +1856,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     if (model.layers[il].ssm_beta_alpha_cat) {
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+        if (model.layers[il].lora_ssm_beta.a) {
+            // the merged matmul runs both modules at once: the two branches join it as one delta
+            ba = ggml_add(ctx0, ba, ggml_concat(ctx0,
+                    build_loop_lora(model.layers[il].lora_ssm_beta,  cur, il),
+                    build_loop_lora(model.layers[il].lora_ssm_alpha, cur, il), 0));
+        }
         cb(ba, "beta_alpha", il);
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
@@ -1722,9 +1870,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
                 ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
     } else {
         beta = build_lora_mm(model.layers[il].ssm_beta, cur);
+        if (model.layers[il].lora_ssm_beta.a) {
+            beta = ggml_add(ctx0, beta, build_loop_lora(model.layers[il].lora_ssm_beta, cur, il));
+        }
         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
 
         alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
+        if (model.layers[il].lora_ssm_alpha.a) {
+            alpha = ggml_add(ctx0, alpha, build_loop_lora(model.layers[il].lora_ssm_alpha, cur, il));
+        }
         alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     }
     cb(beta, "beta", il);
@@ -1813,6 +1967,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(final_output, "final_output", il);
 
     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
+    if (model.layers[il].lora_ssm_out.a) {
+        cur = ggml_add(ctx0, cur, build_loop_lora(model.layers[il].lora_ssm_out, final_output, il));
+    }
     cb(cur, "linear_attn_out", il);
 
     return cur;
@@ -1830,12 +1987,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // the router's branch reads the layer input like the router does; the builder adds it to the logits
+    ggml_tensor * router_lora = model.layers[il].lora_ffn_gate_inp.a
+        ? build_loop_lora(model.layers[il].lora_ffn_gate_inp, cur, il)
+        : nullptr;
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
+            router_lora,
             model.layers[il].ffn_up_exps,
+            nullptr,
             model.layers[il].ffn_gate_exps,
+            nullptr,
             model.layers[il].ffn_down_exps,
+            nullptr,
             nullptr,
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
@@ -1846,13 +2012,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
+        const auto lora_or_null = [](const struct llama_layer_lora & l) -> const struct llama_layer_lora * {
+            return l.a ? &l : nullptr;
+        };
+
         ggml_tensor * ffn_shexp =
             build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,
                 model.layers[il].ffn_gate_shexp, NULL,
                 model.layers[il].ffn_down_shexp, NULL,
                 NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+                LLM_FFN_SILU, LLM_FFN_PAR, il,
+                lora_or_null(model.layers[il].lora_ffn_up_shexp),
+                lora_or_null(model.layers[il].lora_ffn_gate_shexp),
+                lora_or_null(model.layers[il].lora_ffn_down_shexp));
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)

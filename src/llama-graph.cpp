@@ -1939,6 +1939,37 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+ggml_tensor * llm_graph_context::build_loop_lora(
+          const struct llama_layer_lora & lora,
+          ggml_tensor * x,
+              int   il) const {
+    const int64_t rank = lora.a->ne[1];
+
+    ggml_tensor * h = ggml_mul_mat(ctx0, lora.a, x);
+
+    const uint32_t p = hparams.loop_pass_at(il);
+
+    if (lora.gate_pass != nullptr && p > 0) {
+        const uint32_t r     = hparams.loop.passes - 1 - p;
+        const int64_t  rows  = lora.gate_pass->ne[1];
+        const size_t   row_b = ggml_row_size(lora.gate_pass->type, rank);
+
+        // one plus the two gate deltas, held out as `h + h*g` so the graph needs no constant to add to the
+        // gate: the branch runs at its plain scale where the file gates nothing
+        ggml_tensor * gate = ggml_add(ctx0,
+                ggml_view_1d(ctx0, lora.gate_pass, rank, (size_t) std::min(p - 1, (uint32_t) (rows - 1)) * row_b),
+                ggml_view_1d(ctx0, lora.gate_rem,  rank, (size_t) std::min(r,        (uint32_t) (rows - 1)) * row_b));
+
+        h = ggml_add(ctx0, h, ggml_mul(ctx0, h, gate));
+    }
+
+    if (hparams.loop.lora_alpha != 0.0f && hparams.loop.lora_alpha != (float) rank) {
+        h = ggml_scale(ctx0, h, hparams.loop.lora_alpha / (float) rank);
+    }
+
+    return ggml_mul_mat(ctx0, lora.b, h);
+}
+
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
           ggml_tensor * cur) const {
     llm_graph_amax_src1 result = {
@@ -2130,6 +2161,9 @@ llm_graph_qkv llm_graph_context::build_qkv(
     } else {
         // separate Q/K/V path
         Qcur = build_lora_mm(layer.wq, cur);
+        if (layer.lora_wq.a) {
+            Qcur = ggml_add(ctx0, Qcur, build_loop_lora(layer.lora_wq, cur, il));
+        }
         if (reshape) {
             cb(Qcur, "Qcur", il);
         }
@@ -2144,6 +2178,9 @@ llm_graph_qkv llm_graph_context::build_qkv(
             cb(Qcur, "Qcur_clamped", il);
         }
         Kcur = build_lora_mm(layer.wk, cur);
+        if (layer.lora_wk.a) {
+            Kcur = ggml_add(ctx0, Kcur, build_loop_lora(layer.lora_wk, cur, il));
+        }
         if (reshape) {
             cb(Kcur, "Kcur", il);
         }
@@ -2158,6 +2195,9 @@ llm_graph_qkv llm_graph_context::build_qkv(
             cb(Kcur, "Kcur_clamped", il);
         }
         Vcur = build_lora_mm(layer.wv, cur);
+        if (layer.lora_wv.a) {
+            Vcur = ggml_add(ctx0, Vcur, build_loop_lora(layer.lora_wv, cur, il));
+        }
         if (reshape) {
             cb(Vcur, "Vcur", il);
         }
@@ -2199,11 +2239,19 @@ ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * act_scales,
      llm_ffn_op_type   type_op,
    llm_ffn_gate_type   type_gate,
-                 int   il) const {
+                 int   il,
+const llama_layer_lora * lora_up,
+const llama_layer_lora * lora_gate,
+const llama_layer_lora * lora_down) const {
     const llm_arch arch = model.arch;
 
     ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);
+
+    if (lora_up) {
+        tmp = ggml_add(ctx0, tmp, build_loop_lora(*lora_up, cur, il));
+        cb(tmp, "ffn_up_lora", il);
+    }
 
     if (up_b) {
         tmp = ggml_add(ctx0, tmp, up_b);
@@ -2211,16 +2259,25 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (gate) {
+        ggml_tensor * gate_in = cur;
         switch (type_gate) {
             case LLM_FFN_SEQ:
                 {
                     cur = build_lora_mm(gate, tmp);
                     cb(cur, "ffn_gate", il);
+                    if (lora_gate) {
+                        cur = ggml_add(ctx0, cur, build_loop_lora(*lora_gate, tmp, il));
+                        cb(cur, "ffn_gate_lora", il);
+                    }
                 } break;
             case LLM_FFN_PAR:
                 {
                     cur = build_lora_mm(gate, cur);
                     cb(cur, "ffn_gate", il);
+                    if (lora_gate) {
+                        cur = ggml_add(ctx0, cur, build_loop_lora(*lora_gate, gate_in, il));
+                        cb(cur, "ffn_gate_lora", il);
+                    }
                 } break;
         }
 
@@ -2350,7 +2407,12 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
+        ggml_tensor * down_in = cur;
         cur = build_lora_mm(down, cur);
+        if (lora_down) {
+            cur = ggml_add(ctx0, cur, build_loop_lora(*lora_down, down_in, il));
+            cb(cur, "ffn_down_lora", il);
+        }
     }
 
     if (down_b) {

@@ -299,8 +299,70 @@ static std::vector<std::pair<std::string, std::vector<int64_t>>> qwen4exp_carry_
     return decls;
 }
 
+// a loop can also adapt what each pass runs: a low-rank branch over one of the layer's own linears, gated by the
+// pass that entered the layer and the passes still left. the branch is named after the tensor it adapts, and a
+// layer outside the core loop carries the branch without the gates. the names bind a branch to its tensor, so
+// the fixture declares them and the model has to create exactly those
+static std::vector<std::pair<std::string, std::vector<int64_t>>> qwen4exp_lora_decls(
+        int64_t n_embd, int64_t n_head, int64_t n_ff_shexp, int64_t rank, bool moe) {
+    const int64_t n_q       = n_head * 128;               // the fixture's rotary head is 128
+    const int64_t key_dim   = 2 * 128;                    // ssm state * group
+    const int64_t value_dim = (int64_t) n_head * 128;     // ssm state * v heads
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+    struct branch { const char * name; int64_t n_in; int64_t n_out; int layer; bool gated; };
+    const branch branches_all[] = {
+        // the fixture's full_attention_interval is 2, so the core holds one layer of each mixer: blk.1 runs
+        // full attention, blk.2 linear attention. their branches carry pass gates; the coda at blk.3 runs its
+        // branch plain
+        { "blk.1.attn_q",         n_embd, 2*n_q,      1, true  },  // wq holds [q|gate] interleaved per head
+        { "blk.1.attn_k",         n_embd, n_q,        1, true  },
+        { "blk.1.attn_v",         n_embd, n_q,        1, true  },
+        { "blk.1.attn_output",    n_q,    n_embd,     1, true  },
+        { "blk.2.attn_qkv",       n_embd, 2*key_dim + value_dim, 2, true },
+        { "blk.2.attn_gate",      n_embd, value_dim,  2, true  },
+        { "blk.2.ssm_beta",       n_embd, n_head,     2, true  },
+        { "blk.2.ssm_alpha",      n_embd, n_head,     2, true  },
+        { "blk.2.ssm_out",        value_dim, n_embd,  2, true  },
+        { "blk.3.attn_output",    n_q,    n_embd,     3, false },
+    };
+    const branch branches_moe[] = {
+        { "blk.1.ffn_gate_inp",   n_embd, 2,          1, true  },
+        { "blk.1.ffn_gate_shexp", n_embd, n_ff_shexp, 1, true  },
+        { "blk.1.ffn_up_shexp",   n_embd, n_ff_shexp, 1, true  },
+        { "blk.1.ffn_down_shexp", n_ff_shexp, n_embd, 1, true  },
+        { "blk.3.ffn_down_shexp", n_ff_shexp, n_embd, 3, false },
+    };
+
+    std::vector<const branch *> branches;
+    for (const auto & b : branches_all) {
+        branches.push_back(&b);
+    }
+    if (moe) {
+        for (const auto & b : branches_moe) {
+            branches.push_back(&b);
+        }
+    }
+
+    std::vector<std::pair<std::string, std::vector<int64_t>>> decls;
+    for (const auto * b : branches) {
+        decls.push_back({ std::string(b->name) + ".lora_a",   { b->n_in,  rank } });
+        decls.push_back({ std::string(b->name) + ".lora_b",   { rank,     b->n_out } });
+        if (b->gated) {
+            decls.push_back({ std::string(b->name) + ".lora_pass", { rank, 3 } });
+            decls.push_back({ std::string(b->name) + ".lora_rem",  { rank, 3 } });
+        }
+    }
+
+    return decls;
+}
+
+// the fixture's widths: n_head 2, shared-expert width n_ff / 2 with n_ff 384, branch rank 8
+static std::vector<std::pair<std::string, std::vector<int64_t>>> qwen4exp_lora_decls_fixture(const llama_model * model) {
+    return qwen4exp_lora_decls(llama_model_n_embd(model), 2, 192, 8, llama_model_n_expert(model) > 0);
+}
+
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0,
+        const bool qwen4exp_lora = true) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -667,6 +729,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "flat");
             ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
             ms.add_kv(LLM_KV_LOOP_BANK_ROWS,  uint32_t(3));
+            // what each pass adds to the trunk's own linears is scaled by alpha / rank, so a file with branches
+            // has to say the alpha
+            if (qwen4exp_lora) {
+                ms.add_kv(LLM_KV_LOOP_LORA_ALPHA, 32.0f);
+            }
         }
     }
 
@@ -1042,6 +1109,18 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ggml_format_name(&t, "%s", decl.first.c_str());
             gguf_add_tensor(ms.gguf_ctx, &t);
         }
+        if (qwen4exp_lora) {
+            for (const auto & decl : qwen4exp_lora_decls(n_embd, n_head, n_ff / 2, 8, moe)) {
+                ggml_tensor t;
+                memset(&t, 0, sizeof(ggml_tensor));
+                t.type = GGML_TYPE_F32;
+                for (size_t d = 0; d < decl.second.size(); ++d) {
+                    t.ne[d] = decl.second[d];
+                }
+                ggml_format_name(&t, "%s", decl.first.c_str());
+                gguf_add_tensor(ms.gguf_ctx, &t);
+            }
+        }
     }
     return ret;
 }
@@ -1087,6 +1166,16 @@ static void check_saved_layers(const std::string & path, const llm_arch arch, co
             if (gguf_find_tensor(gguf.get(), decl.first.c_str()) < 0) {
                 throw std::runtime_error(string_format("the saved model has no %s", decl.first.c_str()));
             }
+        }
+        for (const auto & decl : qwen4exp_lora_decls_fixture(model)) {
+            if (gguf_find_tensor(gguf.get(), decl.first.c_str()) < 0) {
+                throw std::runtime_error(string_format("the saved model has no %s", decl.first.c_str()));
+            }
+        }
+        // a saved file that lost the alpha would reload its branches scaled by nothing
+        const std::string alpha_name = llama_arch_kv_name(arch, LLM_KV_LOOP_LORA_ALPHA);
+        if (gguf_find_key(gguf.get(), alpha_name.c_str()) < 0) {
+            throw std::runtime_error(string_format("the saved model has no %s", alpha_name.c_str()));
         }
     }
 }
@@ -1705,6 +1794,48 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         LOG("loop keys on an arch that runs no loop, probe %d: %s\n", probe,
                 refused ? (want_loop ? "refused" : "REFUSED, zero values are not a loop")
                         : (want_loop ? "ACCEPTED, the run ignored them" : "loaded"));
+    }
+    // a per-pass branch is scaled by the file's alpha: tensors naming branches without the key to price them
+    // must not load, and the same file without the branches must
+    {
+        gguf_context_ptr no_branch = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 0, false);
+        bool branchless_ok = false;
+        try {
+            llama_model_ptr m = get_model(no_branch.get(), nullptr, seed, stdev, {});
+            branchless_ok = m != nullptr;
+        } catch (const std::exception &) {
+        }
+        n_tests++;
+        if (!branchless_ok) {
+            n_failed++;
+            all_ok = false;
+        }
+        LOG("qwen4exp without per-pass branches: %s\n", branchless_ok ? "loaded" : "FAILED");
+
+        for (const auto & decl : qwen4exp_lora_decls(256, 2, 192, 8, true)) {
+            ggml_tensor t;
+            memset(&t, 0, sizeof(ggml_tensor));
+            t.type = GGML_TYPE_F32;
+            for (size_t d = 0; d < decl.second.size(); ++d) {
+                t.ne[d] = decl.second[d];
+            }
+            ggml_format_name(&t, "%s", decl.first.c_str());
+            gguf_add_tensor(no_branch.get(), &t);
+        }
+        bool unpriced_refused = false;
+        try {
+            llama_model_ptr m = get_model(no_branch.get(), nullptr, seed, stdev, {});
+            unpriced_refused = m == nullptr;
+        } catch (const std::exception &) {
+            unpriced_refused = true;
+        }
+        n_tests++;
+        if (!unpriced_refused) {
+            n_failed++;
+            all_ok = false;
+        }
+        LOG("qwen4exp branches without %s: %s\n", llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_LOOP_LORA_ALPHA).c_str(),
+                unpriced_refused ? "refused" : "ACCEPTED, the branches would run unpriced");
     }
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN) {

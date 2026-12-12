@@ -1135,6 +1135,25 @@ int main() {
         return ggml_add(lc, y, ggml_scale(lc, ggml_mul_mat(lc, L.b, h), L.scale));
     };
 
+    auto lora_build_dist = [&](const lora & L, ggml_tensor * x, int pass, int total) {
+        // the shape the llama.cpp graph runs: `1 + gate` folded in as h + h*g so the graph carries no constant,
+        // and the scale folded ahead of the up weight
+        ggml_tensor * y = ggml_mul_mat(lc, L.w, x);
+        ggml_tensor * h = ggml_mul_mat(lc, L.a, x);
+
+        if (pass >= 1) {
+            const int p_eff = clamp_slot(pass - 1, LROWS);
+            const int r_eff = clamp_slot(total - 1 - pass, LROWS);
+
+            ggml_tensor * gate = ggml_add(lc,
+                    ggml_view_1d(lc, L.pass_delta, LRANK, (size_t) p_eff * LRANK * 4),
+                    ggml_view_1d(lc, L.rem_delta,  LRANK, (size_t) r_eff * LRANK * 4));
+            h = ggml_add(lc, h, ggml_mul(lc, h, gate));
+        }
+
+        return ggml_add(lc, y, ggml_mul_mat(lc, L.b, ggml_scale(lc, h, L.scale)));
+    };
+
     auto lora_ref = [&](const lora & L, const std::vector<float> & W, const std::vector<float> & A, const std::vector<float> & B,
                         const std::vector<float> & x, const std::vector<float> * gate) {
         std::vector<std::vector<float>> h(LRANK, std::vector<float>(LTOK));
@@ -1187,6 +1206,11 @@ int main() {
             ggml_set_name(out, ("lora_out_" + std::to_string(pass)).c_str());
             ggml_build_forward_expand(gf, out);
             outs.push_back(out);
+
+            ggml_tensor * dist = lora_build_dist(L, tx, pass, T);
+            ggml_set_name(dist, ("lora_dist_" + std::to_string(pass)).c_str());
+            ggml_build_forward_expand(gf, dist);
+            outs.push_back(dist);
         }
 
         ggml_backend_sched * sched = ggml_backend_sched_new(&be, nullptr, 1, 4096, false, false);
@@ -1209,9 +1233,11 @@ int main() {
         for (int pass = 0; pass < T; ++pass) {
             const auto gate = pass >= 1 ? lora_gate(L, pd, rd, clamp_slot(pass - 1, LROWS), clamp_slot(T - 1 - pass, LROWS))
                                         : std::vector<float>{};
+            const auto ref  = lora_ref(L, W, A, B, x, pass >= 1 ? &gate : nullptr);
             check_close(pass >= 1 ? "a pass gated by its clamped pass and remaining rows"
                                   : "the first pass takes the gate as one",
-                        lora_read(outs[pass]), lora_ref(L, W, A, B, x, pass >= 1 ? &gate : nullptr));
+                        lora_read(outs[2 * pass]), ref);
+            check_close("the graph's folded shape, per pass", lora_read(outs[2 * pass + 1]), ref);
         }
         printf("  %-56s %d nodes\n", "lora on one layer, 4 passes, one graph", ggml_graph_n_nodes(gf));
     }

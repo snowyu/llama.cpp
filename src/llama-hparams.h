@@ -116,6 +116,11 @@ struct llama_hparams {
         float    carry_gain = 0.0f; // how far a parameter-free carry moves; a carry with weights of its own has none
         uint32_t carry_rows = 0;    // how many passes and horizons a weighted carry's gate banks hold
 
+        // a loop can also adapt what its passes run: low-rank branches over the trunk's own linears, scaled by
+        // this alpha over their rank and gated per rank by the pass that entered the layer and the passes still
+        // left. 0 when the file has no such branches
+        float    lora_alpha = 0.0f;
+
         // the visit map: cache slot il runs the stored layer slot_phys[il], itself when nothing repeats
         std::array<uint32_t, LLAMA_MAX_LAYERS> slot_phys = {};
 
@@ -658,6 +663,11 @@ struct llama_hparams {
 
     // which pass of the core a trunk step runs: 0 for the pass a file's own layers run, 1 for the pass after it
     uint32_t loop_pass(uint32_t step) const;
+
+    // which pass of the core a cache slot runs: 0 for a layer outside the core and for the first pass, 1 up for
+    // each pass after it. unlike loop_pass it asks of a slot, has no carry to admit the step and answers 0
+    // instead of aborting when the step is not in a pass
+    uint32_t loop_pass_at(uint32_t slot) const;
 
     // say what the loop carries between its passes. the geometry has to be loaded first: a carry needs passes
     // to carry between, and only a loop that names its core has a place to restart every pass at

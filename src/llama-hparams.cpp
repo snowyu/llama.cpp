@@ -492,6 +492,21 @@ uint32_t llama_hparams::loop_pass(uint32_t step) const {
     return (step - loop.core_start) / (loop.core_end - loop.core_start);
 }
 
+uint32_t llama_hparams::loop_pass_at(uint32_t slot) const {
+    if (loop.passes < 2 || slot < loop.core_start) {
+        return 0;
+    }
+
+    const uint32_t len = loop.core_end - loop.core_start;
+
+    // the core runs in slots [core_start, core_start + passes*len); anything after it is the coda and runs plain
+    if (slot >= loop.core_start + loop.passes * len) {
+        return 0;
+    }
+
+    return (slot - loop.core_start) / len;
+}
+
 void llama_hparams::set_loop_carry(enum llama_loop_carry kind, float gain) {
     if (kind == LLAMA_LOOP_CARRY_NONE) {
         return;

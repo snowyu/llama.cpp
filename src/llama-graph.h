@@ -1224,6 +1224,16 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // the low-rank branch a looped model puts over one of the layer's own linears: it reads the branch's input,
+    // runs the branch's own weights, and gates the result per rank by the pass of the loop that reached the
+    // layer and the passes still left, both clamped to the table rows so a run past the trained passes
+    // extrapolates on the last row. a branch outside the core, or the pass a file's own layers run, is gated
+    // by one. scaled by the file's alpha over the branch's rank
+    ggml_tensor * build_loop_lora(
+              const struct llama_layer_lora & lora,
+              ggml_tensor * x,  // the same input the adapted linear reads
+                  int   il) const;
+
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
@@ -1280,7 +1290,10 @@ struct llm_graph_context {
              ggml_tensor * act_scales,
          llm_ffn_op_type   type_op,
        llm_ffn_gate_type   type_gate,
-                     int   il) const;
+                     int   il,
+const struct llama_layer_lora * lora_up   = nullptr,
+const struct llama_layer_lora * lora_gate = nullptr,
+const struct llama_layer_lora * lora_down = nullptr) const;
 
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(

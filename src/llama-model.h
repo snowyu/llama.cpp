@@ -296,6 +296,13 @@ struct llama_layer_loop_attn {
     struct ggml_tensor * first_bias = nullptr;  // [hc]: the bias of the first slot, the state the fold stands in
 };
 
+struct llama_layer_lora {
+    struct ggml_tensor * a         = nullptr; // [n_in, rank]
+    struct ggml_tensor * b         = nullptr; // [rank, n_out]
+    struct ggml_tensor * gate_pass = nullptr; // [rank, rows]: the gate delta of the pass that entered this layer ...
+    struct ggml_tensor * gate_rem  = nullptr; // [rank, rows]: ... and of the passes still left, absent outside the core
+};
+
 struct llama_layer {
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
@@ -730,6 +737,22 @@ struct llama_layer {
         struct ggml_tensor * g_delta[3];  // how much of the low-rank branch to add
         struct llama_layer_loop_attn attn;
     } loop_mixer;
+
+    // a loop can adapt what its passes run by putting a low-rank branch over one of the layer's own linears.
+    // a branch exists only where the linear it adapts does, and is named after it
+    struct llama_layer_lora lora_wq;
+    struct llama_layer_lora lora_wk;
+    struct llama_layer_lora lora_wv;
+    struct llama_layer_lora lora_wo;
+    struct llama_layer_lora lora_wqkv;
+    struct llama_layer_lora lora_wqkv_gate;
+    struct llama_layer_lora lora_ssm_beta;
+    struct llama_layer_lora lora_ssm_alpha;
+    struct llama_layer_lora lora_ssm_out;
+    struct llama_layer_lora lora_ffn_gate_inp;
+    struct llama_layer_lora lora_ffn_up_shexp;
+    struct llama_layer_lora lora_ffn_gate_shexp;
+    struct llama_layer_lora lora_ffn_down_shexp;
 
     struct llama_layer_posnet posnet;
 

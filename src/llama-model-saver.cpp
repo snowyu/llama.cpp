@@ -259,6 +259,12 @@ void llama_model_saver::add_kv_from_model() {
                 add_kv(LLM_KV_LOOP_BANK_ROWS,   hparams.loop.carry_rows);
             }
         }
+
+        // what each pass adds to the trunk's own linears is priced by this alpha: a file that lost it would
+        // reload its branches scaled by nothing
+        if (hparams.loop.lora_alpha != 0.0f) {
+            add_kv(LLM_KV_LOOP_LORA_ALPHA,      hparams.loop.lora_alpha);
+        }
     }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);

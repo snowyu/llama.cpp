@@ -303,6 +303,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LOOP_CARRY_KIND,                   "%s.loop.carry_kind"                   },
     { LLM_KV_LOOP_CARRY_GAIN,                   "%s.loop.carry_gain"                   },
     { LLM_KV_LOOP_BANK_ROWS,                    "%s.loop.bank_rows"                    },
+    { LLM_KV_LOOP_LORA_ALPHA,                   "%s.loop.lora_alpha"                   },
     { LLM_KV_METIS_PASS_COUNT,                  "%s.metis.pass_count"                  },
     { LLM_KV_METIS_MEMORY_LENGTH,               "%s.metis.memory_length"               },
     { LLM_KV_METIS_ROUTE_LENGTH,                "%s.metis.route_length"                },
