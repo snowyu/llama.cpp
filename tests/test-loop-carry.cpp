@@ -1054,6 +1054,168 @@ int main() {
         check_close("3 slots, states carried through tensor links", H.fetch(m2), mixer_ref(H.p, m1x, m2c, 2, 0));
     }
 
+    printf("per-pass lora gates\n");
+    // loop_math.py LoRA: delta = ((x A^T) * (1 + pass_delta[p_eff] + rem_delta[r_eff]) * scale) B^T,
+    // the gate indexing the pass that entered the layer and the passes still left, both clamped to the
+    // table rows so a run with more passes than trained extrapolates on the last row
+    struct lora {
+        ggml_tensor * w, * a, * b, * pass_delta, * rem_delta;
+        float         scale;
+        std::vector<float> hw, ha, hb, hp, hr;  // the host-side tables, the same bytes the graph leaves hold
+    };
+
+    const int LOUT = 4, LRANK = 3, LD = 6, LROWS = 2, LTOK = 3;
+
+    const ggml_init_params lip = { 8 * 1024 * 1024, /* mem_buffer */ nullptr, /* no_alloc */ true };
+    ggml_context *         lc  = ggml_init(lip);
+
+    ggml_tensor * one = ggml_new_tensor_1d(lc, GGML_TYPE_F32, 1);
+    ggml_set_name(one, "one");
+
+    auto lora_read = [](ggml_tensor * t) {
+        std::vector<float> v(ggml_nelements(t));
+        ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+        return v;
+    };
+
+    auto lora_tables = [&](lora & L, rng & g) {
+        auto rnd = [&](int n) {
+            std::vector<float> v(n);
+            for (auto & x : v) {
+                x = g.next();
+            }
+            return v;
+        };
+
+        ggml_tensor * w = ggml_new_tensor_2d(lc, GGML_TYPE_F32, LD, LOUT);
+        ggml_tensor * a = ggml_new_tensor_2d(lc, GGML_TYPE_F32, LD, LRANK);
+        ggml_tensor * b = ggml_new_tensor_2d(lc, GGML_TYPE_F32, LRANK, LOUT);
+        ggml_set_name(w, "w");
+        ggml_set_name(a, "lora_a");
+        ggml_set_name(b, "lora_b");
+
+        ggml_tensor * pd = ggml_new_tensor_2d(lc, GGML_TYPE_F32, LRANK, LROWS);
+        ggml_tensor * rd = ggml_new_tensor_2d(lc, GGML_TYPE_F32, LRANK, LROWS);
+        ggml_set_name(pd, "pass_delta");
+        ggml_set_name(rd, "rem_delta");
+
+        L.hw = rnd(LD * LOUT);
+        L.ha = rnd(LD * LRANK);
+        L.hb = rnd(LOUT * LRANK);
+        L.hp = rnd(LRANK * LROWS);
+        L.hr = rnd(LRANK * LROWS);
+
+        L = { w, a, b, pd, rd, 2.0f / LRANK, L.hw, L.ha, L.hb, L.hp, L.hr };
+        return rnd(LD * LTOK);
+    };
+
+    auto lora_gate = [&](const lora & L, const std::vector<float> & pd, const std::vector<float> & rd, int p_eff, int r_eff) {
+        std::vector<float> gate(LRANK);
+        for (int k = 0; k < LRANK; ++k) {
+            gate[k] = 1.0f + pd[p_eff * LRANK + k] + rd[r_eff * LRANK + k];
+        }
+        return gate;
+    };
+
+    auto lora_build = [&](const lora & L, ggml_tensor * x, int pass, int total) {
+        ggml_tensor * y = ggml_mul_mat(lc, L.w, x);
+        ggml_tensor * h = ggml_mul_mat(lc, L.a, x);
+
+        if (pass >= 1) {
+            const int p_eff = clamp_slot(pass - 1, LROWS);          // 1-based extra pass
+            const int r_eff = clamp_slot(total - 1 - pass, LROWS);  // passes still left
+
+            ggml_tensor * gate = ggml_add(lc,
+                    ggml_view_1d(lc, L.pass_delta, LRANK, (size_t) p_eff * LRANK * 4),
+                    ggml_view_1d(lc, L.rem_delta, LRANK, (size_t) r_eff * LRANK * 4));
+            gate       = ggml_add(lc, gate, one);
+            h          = ggml_mul(lc, h, gate);
+        }
+
+        return ggml_add(lc, y, ggml_scale(lc, ggml_mul_mat(lc, L.b, h), L.scale));
+    };
+
+    auto lora_ref = [&](const lora & L, const std::vector<float> & W, const std::vector<float> & A, const std::vector<float> & B,
+                        const std::vector<float> & x, const std::vector<float> * gate) {
+        std::vector<std::vector<float>> h(LRANK, std::vector<float>(LTOK));
+        for (int k = 0; k < LRANK; ++k) {
+            for (int t = 0; t < LTOK; ++t) {
+                float s = 0;
+                for (int d = 0; d < LD; ++d) {
+                    s += A[k * LD + d] * x[(size_t) d + t * LD];
+                }
+                if (gate) {
+                    s *= (*gate)[k] * L.scale;
+                } else {
+                    s *= L.scale;
+                }
+                h[k][t] = s;
+            }
+        }
+        std::vector<float> out((size_t) LOUT * LTOK);
+        for (size_t i = 0; i < out.size(); ++i) {
+            const int o = i % LOUT, t = i / LOUT;
+            float s = 0;
+            for (int d = 0; d < LD; ++d) {
+                s += W[o * LD + d] * x[(size_t) d + t * LD];
+            }
+            for (int k = 0; k < LRANK; ++k) {
+                s += B[o * LRANK + k] * h[k][t];
+            }
+            out[i] = s;
+        }
+        return out;
+    };
+
+    {
+        lora L;
+        auto x = lora_tables(L, r);
+        const auto & W  = L.hw;
+        const auto & A  = L.ha;
+        const auto & B  = L.hb;
+        const auto & pd = L.hp;
+        const auto & rd = L.hr;
+
+        ggml_tensor * tx = ggml_new_tensor_2d(lc, GGML_TYPE_F32, LD, LTOK);
+        ggml_set_name(tx, "x");
+
+        const int    T = 4;  // more passes than the tables have rows: the clamps carry the last ones
+        std::vector<ggml_tensor *> outs;
+        ggml_cgraph * gf = ggml_new_graph_custom(lc, 4096, false);
+        for (int pass = 0; pass < T; ++pass) {
+            ggml_tensor * out = lora_build(L, tx, pass, T);
+            ggml_set_name(out, ("lora_out_" + std::to_string(pass)).c_str());
+            ggml_build_forward_expand(gf, out);
+            outs.push_back(out);
+        }
+
+        ggml_backend_sched * sched = ggml_backend_sched_new(&be, nullptr, 1, 4096, false, false);
+        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+            fail("allocating the lora spike graph");
+        }
+        auto put = [&](ggml_tensor * t, const std::vector<float> & v) {
+            ggml_tensor * node = ggml_graph_get_tensor(gf, ggml_get_name(t));
+            ggml_backend_tensor_set(node ? node : t, v.data(), 0, v.size() * 4);
+        };
+        put(L.w, W);
+        put(L.a, A);
+        put(L.b, B);
+        put(L.pass_delta, pd);
+        put(L.rem_delta, rd);
+        put(one, { 1.0f });
+        put(tx, x);
+        ggml_backend_sched_graph_compute(sched, gf);
+
+        for (int pass = 0; pass < T; ++pass) {
+            const auto gate = pass >= 1 ? lora_gate(L, pd, rd, clamp_slot(pass - 1, LROWS), clamp_slot(T - 1 - pass, LROWS))
+                                        : std::vector<float>{};
+            check_close(pass >= 1 ? "a pass gated by its clamped pass and remaining rows"
+                                  : "the first pass takes the gate as one",
+                        lora_read(outs[pass]), lora_ref(L, W, A, B, x, pass >= 1 ? &gate : nullptr));
+        }
+        printf("  %-56s %d nodes\n", "lora on one layer, 4 passes, one graph", ggml_graph_n_nodes(gf));
+    }
+
     if (n_failed) {
         printf("FAIL: %d check(s)\n", n_failed);
     } else {
