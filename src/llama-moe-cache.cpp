@@ -976,6 +976,7 @@ struct llama_moe_cache::impl {
 
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
+        int32_t phys = -1;                  // the cached layer whose weights this slot runs, if not itself (looped architectures)
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
@@ -1062,6 +1063,13 @@ struct llama_moe_cache::impl {
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         for (size_t il = 0; il < model.layers.size(); ++il) {
+            // a cache slot that runs the weights of another layer (looped architectures) shares its cache:
+            // one LRU key per expert, else the same bytes are uploaded and stored once per pass
+            const int32_t ip = model.layer_phys(il);
+            if (ip != (int32_t) il) {
+                layers[il].phys = ip;
+                continue;
+            }
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
@@ -1477,6 +1485,15 @@ struct llama_moe_cache::impl {
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const {
         return devices[groups[layers[il].ig].id].backend;
+    }
+
+    // the cached layer that graph layer il reads: itself, or the layer whose weights il runs (looped architectures)
+    // every index from a graph passes through this before it reaches a slot map or an LRU key
+    int32_t cache_layer(int32_t il) const {
+        if (il < 0 || il >= (int32_t) layers.size()) {
+            return il;
+        }
+        return layers[il].phys >= 0 ? layers[il].phys : il;
     }
 
     // trace format, little endian: "MCT1", then u32 n_layer, n_expert_used, n_group
@@ -1961,7 +1978,7 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
-    const int32_t il = layer.il;
+    const int32_t il = pimpl->cache_layer(layer.il);
     ggml_context * ctx0 = g.ctx0;
 
     // the side that looks up the layers of the group in this graph, each graph that reads its experts sets it

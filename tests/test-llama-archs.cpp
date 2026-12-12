@@ -213,6 +213,8 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
+        // the looped MoE has cache slots that share one layer's weights: the cache must hold it once
+        case LLM_ARCH_INKLING2_LOOP:
             return true;
         default:
             return false;
