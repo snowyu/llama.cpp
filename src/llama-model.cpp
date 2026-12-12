@@ -1820,6 +1820,27 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // loop metadata means something only to an architecture that built a loop: a count an architecture never
+    // read would run every layer once and call the result the model. get_key answers from kv_overrides first,
+    // so an override naming the wrong architecture is refused the same way a stray key is. the savers write
+    // the loop keys of every dialect into every file, so only values that say "loop" count as a declaration
+    if (!hparams.loop.declared) {
+        uint32_t n;
+        std::string carry_kind;
+
+        const bool declares_a_loop =
+            (ml.get_key(LLM_KV_LOOP_COUNT,         n, false) && n > 1) ||
+            (ml.get_key(LLM_KV_NUM_LOOPS,          n, false) && n > 1) ||
+            (ml.get_key(LLM_KV_METIS_PASS_COUNT,   n, false) && n > 1) ||
+            (ml.get_key(LLM_KV_HRM_LAYERS_PER_STACK, n, false) && n > 0) ||
+            (ml.get_key(LLM_KV_LOOP_CARRY_KIND, carry_kind, false) && carry_kind != "none");
+
+        if (declares_a_loop) {
+            throw std::runtime_error(format("the file declares loop metadata, but the architecture %s runs no loop",
+                    arch_name().c_str()));
+        }
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();

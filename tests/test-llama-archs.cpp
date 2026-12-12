@@ -654,17 +654,20 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,            ple_head_offsets);
         ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,        ple_head_vocab_sizes);
 
-        // the loop stores each layer once: the loader adds slots running layers 1 and 2 again, while the nextn
-        // layer keeps its block and runs itself
-        ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
-        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(3));
-        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
-        // each pass after the first starts from a state the carry builds out of the state that entered the core
-        // and the state the pass before it left: the carry brings its own weights, so the file has to name them
-        // and say how wide its branches are and how many passes and horizons its gates bank
-        ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "flat");
-        ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
-        ms.add_kv(LLM_KV_LOOP_BANK_ROWS,  uint32_t(3));
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            // the loop stores each layer once: the loader adds slots running layers 1 and 2 again, while the nextn
+            // layer keeps its block and runs itself. glm5-next shares the blocks above but runs no loop: loop keys
+            // it never reads would be a load error, not something to leave in the file
+            ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_END,   uint32_t(3));
+            ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+            // each pass after the first starts from a state the carry builds out of the state that entered the core
+            // and the state the pass before it left: the carry brings its own weights, so the file has to name them
+            // and say how wide its branches are and how many passes and horizons its gates bank
+            ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "flat");
+            ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
+            ms.add_kv(LLM_KV_LOOP_BANK_ROWS,  uint32_t(3));
+        }
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
@@ -1655,6 +1658,54 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         LOG("-");
     }
     LOG("|------|---------------|---------|---------------|\n");
+
+    // a model that declares loop metadata is only loadable when its architecture runs a loop: a file carrying
+    // loop keys for an architecture that ignores them must never become a model that runs every layer once
+    {
+        bool clean_ok = false;
+        try {
+            gguf_context_ptr clean_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+            llama_model_ptr clean = get_model(clean_ctx.get(), nullptr, seed, stdev, {});
+            clean_ok = clean != nullptr;
+        } catch (const std::exception &) {
+        }
+        GGML_ASSERT(clean_ok); // the fixture has to load on its own: otherwise the refusal below would mean nothing
+    }
+    for (int probe : {0, 1, 2}) {
+        gguf_context_ptr ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        kv_writer ms(LLM_ARCH_LLAMA, ctx.get());
+        if (probe == 0) {
+            ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_END,   uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        } else if (probe == 1) {
+            ms.add_kv(LLM_KV_NUM_LOOPS, uint32_t(2));
+        } else {
+            // the savers write every dialect's keys into every file: zero values say nothing about a loop and
+            // must not be read as if they did
+            ms.add_kv(LLM_KV_LOOP_COUNT,         uint32_t(1));
+            ms.add_kv(LLM_KV_NUM_LOOPS,          uint32_t(1));
+            ms.add_kv(LLM_KV_METIS_PASS_COUNT,   uint32_t(0));
+            ms.add_kv(LLM_KV_HRM_LAYERS_PER_STACK, uint32_t(0));
+            ms.add_kv(LLM_KV_LOOP_CARRY_KIND,    "none");
+        }
+        bool refused = false;
+        try {
+            llama_model_ptr model = get_model(ctx.get(), nullptr, seed, stdev, {});
+            refused = model == nullptr;
+        } catch (const std::exception &) {
+            refused = true;
+        }
+        const bool want_loop = probe < 2;
+        n_tests++;
+        if (refused != want_loop) {
+            n_failed++;
+            all_ok = false;
+        }
+        LOG("loop keys on an arch that runs no loop, probe %d: %s\n", probe,
+                refused ? (want_loop ? "refused" : "REFUSED, zero values are not a loop")
+                        : (want_loop ? "ACCEPTED, the run ignored them" : "loaded"));
+    }
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN) {
             continue;

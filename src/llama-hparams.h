@@ -121,6 +121,11 @@ struct llama_hparams {
 
         // the keys a file used to say it loops, so that saving writes back the keys loading reads
         uint8_t keys = LLAMA_LOOP_KEYS_NONE;
+
+        // an architecture built this geometry (expand_loop_slots / set_loop_slots ran). loop metadata that no
+        // architecture consumed would run every layer once and pass that off as the looped model, so it is a
+        // load error, never a silent downgrade
+        bool declared = false;
     } loop;
 
     // granite-switch: index of the single-head "router" KV layer that encodes

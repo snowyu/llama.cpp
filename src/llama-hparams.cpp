@@ -634,6 +634,7 @@ void llama_hparams::expand_loop_slots(uint32_t core_start, uint32_t core_end, ui
     loop.core_end   = core_end;
     loop.passes     = passes;
     loop.keys       = keys;
+    loop.declared   = true;
     loop.n_stored   = n_phys + n_layer_nextn; // the extra passes share the layers the file already stored
 
     // the stored layers keep the slot their index names, the loop adds its slots after them, and the nextn
@@ -706,6 +707,7 @@ void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes, const uint3
     loop.core_end   = n_phys;
     loop.passes     = passes;
     loop.keys       = LLAMA_LOOP_KEYS_NONE; // the geometry follows from the slots this file describes
+    loop.declared   = true;
     loop.n_stored   = n_layer_all; // the file describes a set of layers per pass, nextn layers included
 
     // the file describes every cache slot, so a slot that shares a layer's weights has to describe that layout
