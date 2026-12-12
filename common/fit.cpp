@@ -64,7 +64,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        std::vector<uint32_t> * hp_visits = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -158,6 +159,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
+    if (hp_visits != nullptr) {
+        hp_visits->resize(llama_model_n_layer_offload(model));
+        llama_model_layer_visits(model, hp_visits->data(), hp_visits->size());
+    }
 
     common_memory_breakdown_print(ctx);
 
@@ -238,6 +243,32 @@ common_memory_reports common_measure_memory(common_params & params) {
     return res;
 }
 
+// the layers of [begin, begin + n_layers) that give up their tensors first, fewest visits first, ties by descending index
+// a model without a loop visits every layer once, so it keeps the back-to-front eviction it always had
+// the result is in ascending layer order, as it was when every model overflowed its highest layers
+std::vector<uint32_t> common_fit_overflow_layers(
+        uint32_t begin, uint32_t n_layers, uint32_t n_overflow, const std::vector<uint32_t> & visits) {
+    std::vector<uint32_t> layers(n_layers);
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        layers[i] = begin + i;
+    }
+    const auto n_visit = [&](uint32_t il) {
+        return il < visits.size() ? visits[il] : 1;
+    };
+    std::stable_sort(layers.begin(), layers.end(), [&](uint32_t a, uint32_t b) {
+        if (n_visit(a) != n_visit(b)) {
+            return n_visit(a) < n_visit(b);
+        }
+        return a > b;
+    });
+    if (n_overflow >= n_layers) {
+        return layers;
+    }
+    std::vector<uint32_t> res(layers.begin(), layers.begin() + n_overflow);
+    std::sort(res.begin(), res.end());
+    return res;
+}
+
 common_device_memory_data_vec common_get_device_memory_data(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -278,6 +309,7 @@ static void common_params_fit_impl(
     uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
+    std::vector<uint32_t> hp_visits; // how often the model runs each layer that holds weights
 
     // with non-unified kv, we need to take into account n_streams
     // for example, if memory can hold more than model's trained context size, we must extend the n_ctx to hold enough n_streams
@@ -349,7 +381,7 @@ static void common_params_fit_impl(
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
-    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &hp_visits);
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -361,7 +393,7 @@ static void common_params_fit_impl(
         if (n_streams > 1) {
             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                 __func__, n_ctx_max, n_streams);
-            dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &hp_visits);
         }
     }
     add_extra_memory(dmds_full);
@@ -500,7 +532,7 @@ static void common_params_fit_impl(
 
                     int64_t sum_projected_used_min_ctx = 0;
                     cparams->n_ctx = n_ctx_min_total;
-                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &hp_visits);
                     add_extra_memory(dmds_min_ctx);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
@@ -665,8 +697,12 @@ static void common_params_fit_impl(
 
         size_t itbo = 0;
         for (size_t id = 0; id < nd; id++) {
-            il0 += ngl_per_device[id].n_full();
-            for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
+            const ngl_t & n = ngl_per_device[id];
+            // the layers that overflow on this device are the ones the model runs fewest: for a looped model
+            // the core of the loop is evicted last, its weights are used by more passes than the rest
+            const std::vector<uint32_t> overflow = common_fit_overflow_layers(il0, n.n_layer, n.n_part, hp_visits);
+            for (size_t i = 0; i < overflow.size(); i++) {
+                const uint32_t il = overflow[i];
                 if (itbo + 1 >= ntbo) {
                     tensor_buft_overrides[itbo].pattern = nullptr;
                     tensor_buft_overrides[itbo].buft    = nullptr;
@@ -675,11 +711,11 @@ static void common_params_fit_impl(
                     throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
                         + std::to_string(ntbo) + " is insufficient for model");
                 }
-                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
-                tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, i == 0 ? n.overflow_type : LAYER_FRACTION_MOE);
+                tensor_buft_overrides[itbo].buft = i == 0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
                 itbo++;
             }
-            il0 += ngl_per_device[id].n_part;
+            il0 += n.n_layer;
         }
         tensor_buft_overrides[itbo].pattern = nullptr;
         tensor_buft_overrides[itbo].buft    = nullptr;
@@ -696,7 +732,7 @@ static void common_params_fit_impl(
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
         dmds_t dmd_nl = common_get_device_memory_data_impl(
-            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &hp_visits);
         add_extra_memory(dmd_nl);
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
@@ -725,7 +761,7 @@ static void common_params_fit_impl(
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &hp_visits);
         add_extra_memory(dmds_cpu_moe);
 
         for (size_t id = 0; id < nd; id++) {

@@ -39,6 +39,10 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 // smaller than llama_model_n_layer() for looped architectures whose extra cache slots alias other layers
 LLAMA_API int32_t llama_model_n_layer_offload(const struct llama_model * model);
 
+// how many times the model runs the weights of each layer that holds weights, n = llama_model_n_layer_offload()
+// a model without a loop runs each layer once, the core of a looped model runs its layers once per pass
+LLAMA_API void llama_model_layer_visits(const struct llama_model * model, uint32_t * visits, uint32_t n);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

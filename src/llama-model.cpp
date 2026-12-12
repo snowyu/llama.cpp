@@ -3834,6 +3834,18 @@ int32_t llama_model_n_layer_offload(const llama_model * model) {
     return model->n_layer_offload();
 }
 
+void llama_model_layer_visits(const llama_model * model, uint32_t * visits, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        visits[i] = 0;
+    }
+    for (uint32_t il = 0; il < model->hparams.n_layer_all; ++il) {
+        const int ip = model->layer_phys(il);
+        if (ip >= 0 && (uint32_t) ip < n) {
+            visits[ip]++;
+        }
+    }
+}
+
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }

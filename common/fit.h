@@ -72,6 +72,13 @@ struct common_memory_reports {
 // rows of common_memory_breakdown_print: model devices first, then host
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const llama_context * ctx);
 
+// the layers of [begin, begin + n_layers) that give up their tensors first when a device cannot hold them all:
+// by how often the model runs each layer, fewest first (see llama_model_layer_visits), ties by descending index,
+// which is the back-to-front eviction a model without a loop always had
+// the result is in emission order, the first layer may overflow by a variable fraction
+std::vector<uint32_t> common_fit_overflow_layers(
+        uint32_t begin, uint32_t n_layers, uint32_t n_overflow, const std::vector<uint32_t> & visits);
+
 // load model + context with no_alloc and return the memory breakdown, params are used as-is
 // n_ctx_train and n_ctx are optional outputs; throws on failure
 std::vector<common_memory_breakdown_row> common_fit_measure(
