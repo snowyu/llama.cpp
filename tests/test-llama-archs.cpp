@@ -448,6 +448,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_vocab = 3072; // TODO: should be 4096, but user code cannot get `n_vocab_out` yet [TAG_LLAMA_N_VOCAB_OUT]
     } else if (arch == LLM_ARCH_HRM_TEXT) {
         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
+    } else if (arch == LLM_ARCH_QWEN35) {
+        // three linear layers and one full-attention layer: the loop repeats a linear layer and the attention
+        // layer, so both kinds of per-slot cache run in the extra pass
+        n_layer = 4;
     } else if (arch == LLM_ARCH_QWEN4EXP) {
         // prelude 0, core 1 and 2 run twice, coda 3, and a nextn layer that keeps its own block
         n_layer = 5;
@@ -736,6 +740,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
                 ms.add_kv(LLM_KV_LOOP_LORA_ALPHA, 32.0f);
             }
         }
+    }
+
+    if (arch == LLM_ARCH_QWEN35) {
+        // the file stores the four layers once; slots run layers 2 and 3 again in the second pass
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
