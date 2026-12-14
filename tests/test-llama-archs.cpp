@@ -267,7 +267,10 @@ struct kv_writer {
 // the layer the core starts at, the folds that mix passes hang off the core layers they run after. the names are
 // a fact standard of the carriers published outside this repo, so the fixture declares them and the model has to
 // create exactly those
-static std::vector<std::pair<std::string, std::vector<int64_t>>> qwen4exp_carry_decls(
+// the weights a carried loop stores: the stage that starts an extra pass off at the core's first layer, and
+// the fold at one core layer the file names. the names and shapes are architecture-neutral - hc is the number
+// of residual streams the model carries over, not a fact of the arch
+static std::vector<std::pair<std::string, std::vector<int64_t>>> loop_carry_decls(
         int entry_layer, int mixer_layer, int64_t n_embd, int64_t hc, int64_t rank, int64_t rows) {
     const int64_t stream = hc * n_embd;
 
@@ -745,10 +748,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     if (arch == LLM_ARCH_QWEN35) {
-        // the file stores the four layers once; slots run layers 2 and 3 again in the second pass
+        // the file stores the four layers once; slots run layers 2 and 3 again in the second pass. the passes
+        // fold into each other through a flat carry over the model's one residual stream, mixed in at layer 3
         ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
         ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
         ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "flat");
+        ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
+        ms.add_kv(LLM_KV_LOOP_BANK_ROWS,  uint32_t(3));
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
@@ -1115,10 +1122,25 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         gguf_add_tensor(ms.gguf_ctx, &t);
     }
 
+    if (arch == LLM_ARCH_QWEN35) {
+        // the same carry, over this model's one residual stream: entry at the core's first layer (2), fold at
+        // the core's attention layer (3)
+        for (const auto & decl : loop_carry_decls(2, 3, n_embd, 1, 8, 3)) {
+            ggml_tensor t;
+            memset(&t, 0, sizeof(ggml_tensor));
+            t.type = GGML_TYPE_F32;
+            for (size_t d = 0; d < decl.second.size(); ++d) {
+                t.ne[d] = decl.second[d];
+            }
+            ggml_format_name(&t, "%s", decl.first.c_str());
+            gguf_add_tensor(ms.gguf_ctx, &t);
+        }
+    }
+
     if (arch == LLM_ARCH_QWEN4EXP) {
         // a carried loop states its shape in the tensors the file names: the model reads the widths of its
         // branches back from them, so the fixture has to declare them
-        for (const auto & decl : qwen4exp_carry_decls(1, 2, n_embd, 4, 8, 3)) {
+        for (const auto & decl : loop_carry_decls(1, 2, n_embd, 4, 8, 3)) {
             ggml_tensor t;
             memset(&t, 0, sizeof(ggml_tensor));
             t.type = GGML_TYPE_F32;
@@ -1196,10 +1218,19 @@ static void check_saved_layers(const std::string & path, const llm_arch arch, co
         }
     }
 
+    if (arch == LLM_ARCH_QWEN35) {
+        // the carry is saved under the same names it was loaded by: a fine-tuned qwen35 carrier round-trips
+        for (const auto & decl : loop_carry_decls(2, 3, llama_model_n_embd(model), 1, 8, 3)) {
+            if (gguf_find_tensor(gguf.get(), decl.first.c_str()) < 0) {
+                throw std::runtime_error(string_format("the saved model has no %s", decl.first.c_str()));
+            }
+        }
+    }
+
     if (arch == LLM_ARCH_QWEN4EXP) {
         // the carry's tensor names are a fact standard of the carriers published outside this repo: a model
         // asking for names of its own loads its fixtures and loads nothing a real carrier can feed it
-        for (const auto & decl : qwen4exp_carry_decls(1, 2, llama_model_n_embd(model), 4, 8, 3)) {
+        for (const auto & decl : loop_carry_decls(1, 2, llama_model_n_embd(model), 4, 8, 3)) {
             if (gguf_find_tensor(gguf.get(), decl.first.c_str()) < 0) {
                 throw std::runtime_error(string_format("the saved model has no %s", decl.first.c_str()));
             }
