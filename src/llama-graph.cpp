@@ -4977,3 +4977,256 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
 
     return relative_bucket;
 }
+
+// a carry's gate for one pass: its base plus the row each of its banks picks, one by the pass and one by the
+// passes still to run. the banks are [n_embd, hc, rows]; a run longer than a bank clamps to its last row, the
+// way the checkpoints were trained to be read
+static ggml_tensor * carry_gate(
+        ggml_context * ctx,
+        ggml_tensor *  base,
+        ggml_tensor *  pass,
+        ggml_tensor *  rem,
+        uint32_t       ip,
+        uint32_t       ir,
+        bool           tanh) {
+    const int64_t n_embd = base->ne[0];
+    const int64_t hc     = base->ne[1];
+    const int64_t rows   = pass->ne[2];
+
+    // a run over more passes than a bank holds clamps to its last row, the way these checkpoints are read
+    const int64_t slot_p = ip < (uint32_t) rows ? (int64_t) ip : rows - 1;
+    const int64_t slot_r = ir < (uint32_t) rows ? (int64_t) ir : rows - 1;
+
+    ggml_tensor * g = ggml_add(ctx, base,
+            ggml_view_3d(ctx, pass, n_embd, hc, 1, pass->nb[1], pass->nb[2], slot_p * pass->nb[2]));
+    g = ggml_add(ctx, g,
+            ggml_view_3d(ctx, rem, n_embd, hc, 1, rem->nb[1], rem->nb[2], slot_r * rem->nb[2]));
+
+    return tanh ? ggml_tanh(ctx, g) : g;
+}
+
+// the RMS of each stream of a wide residual: [n_embd, hc, nt] -> [1, hc, nt]
+static ggml_tensor * carry_rms(ggml_context * ctx, ggml_tensor * x) {
+    ggml_tensor * r = ggml_sum_rows(ctx, ggml_mul(ctx, x, x));
+
+    return ggml_sqrt(ctx, ggml_scale(ctx, r, 1.0f / (float) x->ne[0]));
+}
+
+// move each stream of src to the RMS of ref: what keeps a state a deeper pass wrote the size the trunk's own
+// weights expect. the eps of the norm itself is the trunk's, the one the state is normalised against
+static ggml_tensor * carry_rms_match(ggml_context * ctx, ggml_tensor * src, ggml_tensor * ref, float eps) {
+    return ggml_mul(ctx, ggml_rms_norm(ctx, src, eps), carry_rms(ctx, ref));
+}
+
+// rmsnorm with a zero-centered weight, x / rms(x) * (1 + w): the checkpoints store these weights centered on
+// zero, so the 1 is applied here rather than folded into the file
+static ggml_tensor * carry_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, float eps) {
+    ggml_tensor * xn = ggml_rms_norm(ctx, x, eps);
+
+    return ggml_add(ctx, ggml_mul(ctx, xn, w), xn);
+}
+
+// the low-rank branch both carry stages write through: A reads the wide stream, B writes one back out
+static ggml_tensor * carry_lowrank(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b, ggml_tensor * in) {
+    const int64_t n_embd = in->ne[0];
+    const int64_t hc     = in->ne[1];
+    const int64_t nt     = in->ne[2];
+
+    ggml_tensor * lo = ggml_mul_mat(ctx, a, ggml_view_2d(ctx, in, n_embd*hc, nt, in->nb[2], 0));
+    lo               = ggml_mul_mat(ctx, b, lo);
+
+    return ggml_reshape_3d(ctx, lo, n_embd, hc, nt);
+}
+
+// how a carry ends a fold: move from the state it stands in towards the state it blended in, by one gate, and
+// add a low-rank branch, by another. the gates say how much, so a fold that keeps only what it stands in needs
+// no gate to be open
+static ggml_tensor * carry_fold(
+        ggml_context * ctx,
+        ggml_tensor * self,
+        ggml_tensor * blend,
+        ggml_tensor * delta,
+        ggml_tensor * g_blend,
+        ggml_tensor * g_delta) {
+    return ggml_add(ctx,
+            ggml_add(ctx, self, ggml_mul(ctx, ggml_sub(ctx, blend, self), g_blend)),
+            ggml_mul(ctx, delta, g_delta));
+}
+
+// start an extra pass off: the state that entered the core, opened onto the states the passes before it left,
+// plus a low-rank branch read out of both. every term is RMS-matched back to the anchor, so a deeper pass cannot
+// walk the residual off the scale the trunk was trained on
+ggml_tensor * llm_graph_context::build_loop_entry(
+        ggml_tensor * anchor,
+        const std::vector<ggml_tensor *> & exits,
+        int      il,
+        uint32_t ip,
+        uint32_t ir) {
+    const auto & w = model.layers[il].loop_entry;
+
+    const int64_t n_embd = anchor->ne[0];
+    const int64_t hc     = anchor->ne[1];
+    const int64_t nt     = anchor->ne[2];
+    const float   eps    = hparams.f_norm_rms_eps;
+
+    const bool attn = hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN;
+
+    // what the fold blends in: the state the pass before it left (a flat carry has a say about one pass at a
+    // time), or an attention over every pass before it (an attn carry reads them together)
+    ggml_tensor * s_blend;
+    ggml_tensor * ns;
+
+    if (attn) {
+        std::vector<ggml_tensor *> cand;
+        cand.push_back(anchor);
+        for (ggml_tensor * s : exits) {
+            cand.push_back(carry_rms_match(ctx0, s, anchor, eps));
+        }
+
+        s_blend = build_loop_blend(w.attn, anchor, cand, il, ip, ir);
+        ns      = carry_norm(ctx0, s_blend, w.norm_blend, eps);
+    } else {
+        ns      = carry_norm(ctx0, exits.back(), w.norm_blend, eps);
+        s_blend = carry_rms_match(ctx0, ns, anchor, eps);
+    }
+
+    ggml_tensor * na = carry_norm(ctx0, anchor, w.norm_anchor, eps);
+
+    ggml_tensor * cat = ggml_concat(ctx0,
+            ggml_view_2d(ctx0, ns, n_embd*hc, nt, ns->nb[2], 0),
+            ggml_view_2d(ctx0, na, n_embd*hc, nt, na->nb[2], 0), 0);
+
+    ggml_tensor * delta = ggml_mul_mat(ctx0, w.lowrank_b, ggml_mul_mat(ctx0, w.lowrank_a, cat));
+    delta               = ggml_reshape_3d(ctx0, delta, n_embd, hc, nt);
+    delta               = carry_rms_match(ctx0, delta, anchor, eps);
+
+    // a flat carry adds its branch straight in; an attn carry says how much of it to add in a weight too
+    ggml_tensor * g_blend = carry_gate(ctx0, w.g_blend[0], w.g_blend[1], w.g_blend[2], ip, ir, true);
+    ggml_tensor * g_delta = carry_gate(ctx0, w.g_delta[0], w.g_delta[1], w.g_delta[2], ip, ir, attn);
+
+    ggml_tensor * out = carry_fold(ctx0, anchor, s_blend, delta, g_blend, g_delta);
+    cb(out, "hc_carry_entry", il);
+
+    return out;
+}
+
+// fold the passes before into this one at a point inside the core. the flat carry reads the state the pass
+// before it left as a low-rank branch added to the stream, which the file's own gate rescales; the attn carry
+// blends the states earlier passes reached at this layer into the stream, and adds a branch read out of that
+// blend. what the fold stands in is always kept, and the gates say how much of the rest to take
+ggml_tensor * llm_graph_context::build_loop_mixer(
+        ggml_tensor * x,
+        const std::vector<ggml_tensor *> & prev,
+        int      il,
+        uint32_t ip,
+        uint32_t ir) {
+    const auto & w = model.layers[il].loop_mixer;
+
+    const float eps = hparams.f_norm_rms_eps;
+
+    const bool attn = hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN;
+
+    ggml_tensor * m_blend = nullptr;
+    ggml_tensor * delta;
+
+    if (attn) {
+        std::vector<ggml_tensor *> cand;
+        cand.push_back(x);
+        for (ggml_tensor * t : prev) {
+            cand.push_back(carry_rms_match(ctx0, t, x, eps));
+        }
+
+        m_blend = build_loop_blend(w.attn, x, cand, il, ip, ir);
+        delta   = carry_lowrank(ctx0, w.lowrank_a, w.lowrank_b, carry_norm(ctx0, m_blend, w.norm, eps));
+    } else {
+        delta = carry_lowrank(ctx0, w.lowrank_a, w.lowrank_b, carry_norm(ctx0, prev.back(), w.norm, eps));
+    }
+
+    delta = carry_rms_match(ctx0, delta, x, eps);
+
+    ggml_tensor * g_blend = carry_gate(ctx0, w.g_blend[0], w.g_blend[1], w.g_blend[2], ip, ir, attn);
+    ggml_tensor * g_delta = carry_gate(ctx0, w.g_delta[0], w.g_delta[1], w.g_delta[2], ip, ir, attn);
+
+    ggml_tensor * out;
+    if (attn) {
+        out = carry_fold(ctx0, x, m_blend, delta, g_blend, g_delta);
+    } else {
+        // the stream is rescaled by (1 + gate), written as gate*x + x because a graph has no constant to add
+        out = ggml_add(ctx0,
+                ggml_add(ctx0, x, ggml_mul(ctx0, x, g_blend)),
+                ggml_mul(ctx0, delta, g_delta));
+    }
+    cb(out, "hc_carry_mix", il);
+
+    return out;
+}
+
+// the attention both `attn` folds run: a query per stream from the state the fold stands in, keys per stream per
+// candidate state, and a softmax over the candidates. candidate 0 is the state the fold stands in, biased by the
+// file's own bias for it; the rest are the states of the passes before, biased by the bank row of their slot
+ggml_tensor * llm_graph_context::build_loop_blend(
+        const struct llama_layer_loop_attn & w,
+        ggml_tensor * self,
+        const std::vector<ggml_tensor *> & cand,
+        int      il,
+        uint32_t ip,
+        uint32_t ir) {
+    const int64_t n_embd = self->ne[0];
+    const int64_t hc     = self->ne[1];
+    const int64_t nt     = self->ne[2];
+    const int64_t qdim   = w.q_proj->ne[1];
+    const int64_t rows   = w.slot_bias->ne[1];
+    const float   eps    = hparams.f_norm_rms_eps;
+
+    const int64_t slot_p = ip < (uint32_t) rows ? (int64_t) ip : rows - 1;
+    const int64_t slot_r = ir < (uint32_t) rows ? (int64_t) ir : rows - 1;
+
+    ggml_tensor * blend = nullptr;
+
+    for (int64_t h = 0; h < hc; ++h) {
+        // the query of one stream: the state the fold stands in normalised without a weight, and told which pass
+        // this is and how many passes are left after it
+        ggml_tensor * q = ggml_mul_mat(ctx0,
+                ggml_view_2d(ctx0, w.q_proj, n_embd, qdim, w.q_proj->nb[1], h*w.q_proj->nb[2]),
+                ggml_rms_norm(ctx0, ggml_view_2d(ctx0, self, n_embd, nt, self->nb[2], h*self->nb[1]), eps));
+        q = ggml_add(ctx0, q, ggml_add(ctx0,
+                    ggml_view_2d(ctx0, w.q_pass_emb, qdim, 1, w.q_pass_emb->nb[1],
+                            h*w.q_pass_emb->nb[1] + slot_p*w.q_pass_emb->nb[2]),
+                    ggml_view_2d(ctx0, w.q_rem_emb, qdim, 1, w.q_rem_emb->nb[1],
+                            h*w.q_rem_emb->nb[1] + slot_r*w.q_rem_emb->nb[2])));
+
+        ggml_tensor * logits = nullptr;
+
+        for (size_t k = 0; k < cand.size(); ++k) {
+            ggml_tensor * k_h = ggml_mul_mat(ctx0,
+                    ggml_view_2d(ctx0, w.k_proj, n_embd, qdim, w.k_proj->nb[1], h*w.k_proj->nb[2]),
+                    ggml_rms_norm(ctx0, ggml_view_2d(ctx0, cand[k], n_embd, nt, cand[k]->nb[2], h*cand[k]->nb[1]), eps));
+
+            // one logit per candidate and token: how well its key lines up with this stream's query, over the
+            // whole width of the stream
+            ggml_tensor * l = ggml_scale(ctx0, ggml_mean(ctx0, ggml_mul(ctx0, q, k_h)), sqrtf((float) qdim));
+            l = ggml_add(ctx0, l, k == 0
+                    ? ggml_view_2d(ctx0, w.first_bias, 1, 1, w.first_bias->nb[1], h*w.first_bias->nb[0])
+                    : ggml_view_2d(ctx0, w.slot_bias,  1, 1, w.slot_bias->nb[1],  h*w.slot_bias->nb[0] +
+                            ((int64_t) k - 1 < rows ? (int64_t) k - 1 : rows - 1)*w.slot_bias->nb[1]));
+
+            logits = logits ? ggml_concat(ctx0, logits, l, 0) : l;
+        }
+
+        ggml_tensor * alpha = ggml_soft_max(ctx0, logits);
+        ggml_tensor * mix   = nullptr;
+
+        for (size_t k = 0; k < cand.size(); ++k) {
+            ggml_tensor * a = ggml_view_2d(ctx0, alpha, 1, nt, alpha->nb[1], k*alpha->nb[0]);
+            ggml_tensor * c = ggml_view_2d(ctx0, cand[k], n_embd, nt, cand[k]->nb[2], h*cand[k]->nb[1]);
+
+            mix = mix ? ggml_add(ctx0, mix, ggml_mul(ctx0, c, a)) : ggml_mul(ctx0, c, a);
+        }
+
+        blend = blend ? ggml_concat(ctx0, blend, ggml_reshape_3d(ctx0, mix, n_embd, 1, nt), 1)
+                      : ggml_reshape_3d(ctx0, mix, n_embd, 1, nt);
+    }
+    cb(blend, "hc_carry_blend", il);
+
+    return blend;
+}

@@ -1868,6 +1868,17 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         }
     }
 
+    // a carry belongs to a loop the architecture read and chose to run: a file that names one for an
+    // architecture that never reads carry keys must not run as a model that has none
+    if (hparams.loop.declared && hparams.loop.carry == LLAMA_LOOP_CARRY_NONE) {
+        std::string carry_kind;
+
+        if (ml.get_key(LLM_KV_LOOP_CARRY_KIND, carry_kind, false) && carry_kind != "none") {
+            throw std::runtime_error(format("the file declares a %s loop carry, but the architecture %s runs none",
+                    carry_kind.c_str(), arch_name().c_str()));
+        }
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -1882,6 +1893,145 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (hparams.rope_section_order != LLAMA_ROPE_SECTION_ORDER_TYXZ && hparams.n_pos_per_embd() != 4) {
         throw std::runtime_error("rope section order " + llama_rope_section_order_name(hparams.rope_section_order) + " requires M-RoPE");
+    }
+}
+
+// the carry keys of a looped file, read by every architecture that runs the shared carry maths: a carry the
+// geometry has nowhere to put is rejected here, so a file that names one is not quietly run as a model that
+// has none
+void llama_model_base::load_loop_carry_hparams(llama_model_loader & ml) {
+    // what the passes carry is read whether or not this model loops: set_loop_carry rejects a carry the
+    // geometry has nowhere to put, so a file that names one is not quietly run as a model that has none
+    std::string carry_kind = "none";
+    if (ml.get_key(LLM_KV_LOOP_CARRY_KIND, carry_kind, false)) {
+        enum llama_loop_carry carry;
+
+        if (!llama_loop_carry_from_name(carry_kind.c_str(), carry)) {
+            throw std::runtime_error(format("%s: loop carry '%s' has no maths here to run it", arch_name().c_str(), carry_kind.c_str()));
+        }
+
+        float gain = 0.0f;
+        if (carry == LLAMA_LOOP_CARRY_FIXED) {
+            ml.get_key(LLM_KV_LOOP_CARRY_GAIN, gain); // a carry with no weights of its own has to say how far
+        } else if (carry != LLAMA_LOOP_CARRY_NONE) {
+            // a carry that brings weights says how wide its low-rank branches are and how many passes and
+            // horizons their gates bank. the tensors it stores have to agree, which loading checks
+            ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop.gate_rank);
+            ml.get_key(LLM_KV_LOOP_BANK_ROWS, hparams.loop.carry_rows);
+
+            if (!hparams.loop.gate_rank || !hparams.loop.carry_rows) {
+                throw std::runtime_error(format(
+                    "%s: a %s carry needs a %s and a %s above zero",
+                    arch_name().c_str(), carry_kind.c_str(), ml.llm_kv(LLM_KV_LOOP_GATE_RANK).c_str(),
+                    ml.llm_kv(LLM_KV_LOOP_BANK_ROWS).c_str()));
+            }
+        }
+
+        hparams.set_loop_carry(carry, gain);
+    }
+}
+
+// the weights of a carry: the stage that starts an extra pass off, stored at the core's first layer, and the
+// fold of the passes before into this one, stored at whichever core layers the file names. hc is the number of
+// residual streams this model runs its carry over - the file's carry tensors are cut at the same number - and
+// flags are the load flags of the trunk layers the carry hangs on
+void llama_model_base::load_loop_carry(llama_model_loader & ml, const int64_t hc, const int flags) {
+    const int64_t n_embd = hparams.n_embd;
+    const int64_t hc_dim = hc * n_embd;
+
+    // a carried loop says which of its core layers fold the passes into each other by naming their mixers, and
+    // hangs the stage that starts a pass off the layer the core starts at. a carry the file names but does not
+    // store is missing tensors here; tensors stored for a carry it does not name are never created, and
+    // loading rejects either
+    if (hparams.loop.carry == LLAMA_LOOP_CARRY_FLAT || hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN) {
+        const int64_t rank    = hparams.loop.gate_rank;
+        const int64_t rows    = hparams.loop.carry_rows;
+        const bool    is_attn = hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN;
+
+        // both carries read their two gates the same way: a base, a bank the pass index picks and a bank the
+        // passes still to run pick. only the names each family goes by differ between them
+        const auto load_gates = [&] (ggml_tensor * * gate, int il, enum llm_tensor base,
+                enum llm_tensor pass, enum llm_tensor rem) {
+            gate[0] = create_tensor(tn(base, "weight", il), { n_embd, hc },      flags);
+            gate[1] = create_tensor(tn(pass, "weight", il), { n_embd, hc, rows }, flags);
+            gate[2] = create_tensor(tn(rem,  "weight", il), { n_embd, hc, rows }, flags);
+        };
+
+        // an `attn` carry attends over the states of the passes before it. how wide its queries are is a fact of
+        // the file, not a key: the projections carry it in their own shape
+        int64_t qdim = 0;
+        if (is_attn) {
+            int64_t ne[GGML_MAX_DIMS];
+            if (ml.get_tensor_dims(tn(LLM_TENSOR_LOOP_ENTRY_QUERY, "weight", hparams.loop.core_start).str(), ne)) {
+                qdim = ne[1]; // [n_embd, query, hc]
+            }
+        }
+
+        const auto load_attn = [&] (struct llama_layer_loop_attn & w, int il, enum llm_tensor q,
+                enum llm_tensor k, enum llm_tensor q_pass, enum llm_tensor q_rem,
+                enum llm_tensor slot, enum llm_tensor first) {
+            w.q_proj     = create_tensor(tn(q,      "weight", il), { n_embd, qdim, hc }, flags);
+            w.k_proj     = create_tensor(tn(k,      "weight", il), { n_embd, qdim, hc }, flags);
+            w.q_pass_emb = create_tensor(tn(q_pass, "weight", il), { qdim, hc, rows },   flags);
+            w.q_rem_emb  = create_tensor(tn(q_rem,  "weight", il), { qdim, hc, rows },   flags);
+            w.slot_bias  = create_tensor(tn(slot,   "weight", il), { hc, rows },         flags);
+            w.first_bias = create_tensor(tn(first,  "weight", il), { hc },               flags);
+        };
+
+        for (int il = (int) hparams.loop.core_start; il < (int) hparams.loop.core_end; ++il) {
+            if (!ml.has_tensor(tn(LLM_TENSOR_LOOP_MIX_A, "weight", il))) {
+                continue;
+            }
+
+            auto & mix = layers[il].loop_mixer;
+
+            mix.lowrank_a = create_tensor(tn(LLM_TENSOR_LOOP_MIX_A,    "weight", il), { hc_dim, rank }, flags);
+            mix.lowrank_b = create_tensor(tn(LLM_TENSOR_LOOP_MIX_B,    "weight", il), { rank, hc_dim }, flags);
+            mix.norm      = create_tensor(tn(LLM_TENSOR_LOOP_MIX_NORM, "weight", il), { n_embd, hc },   flags);
+
+            if (is_attn) {
+                load_gates(mix.g_blend, il, LLM_TENSOR_LOOP_MIX_G_STATE_BASE, LLM_TENSOR_LOOP_MIX_G_STATE_PASS,
+                        LLM_TENSOR_LOOP_MIX_G_STATE_REM);
+                load_gates(mix.g_delta, il, LLM_TENSOR_LOOP_MIX_GAMMA_BASE, LLM_TENSOR_LOOP_MIX_GAMMA_PASS,
+                        LLM_TENSOR_LOOP_MIX_GAMMA_REM);
+
+                load_attn(mix.attn, il, LLM_TENSOR_LOOP_MIX_QUERY, LLM_TENSOR_LOOP_MIX_KEY,
+                        LLM_TENSOR_LOOP_MIX_Q_PASS_EMB, LLM_TENSOR_LOOP_MIX_Q_REM_EMB,
+                        LLM_TENSOR_LOOP_MIX_SLOT_BIAS, LLM_TENSOR_LOOP_MIX_FIRST_BIAS);
+            } else {
+                load_gates(mix.g_blend, il, LLM_TENSOR_LOOP_MIX_KAPPA, LLM_TENSOR_LOOP_MIX_KAPPA_PASS,
+                        LLM_TENSOR_LOOP_MIX_KAPPA_REM);
+                load_gates(mix.g_delta, il, LLM_TENSOR_LOOP_MIX_GAMMA, LLM_TENSOR_LOOP_MIX_GAMMA_PASS,
+                        LLM_TENSOR_LOOP_MIX_GAMMA_REM);
+            }
+        }
+
+        const int il_entry = (int) hparams.loop.core_start;
+        auto &    entry    = layers[il_entry].loop_entry;
+
+        entry.lowrank_a   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_A, "weight", il_entry),
+                { 2*hc_dim, rank }, flags);
+        entry.lowrank_b   = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_B, "weight", il_entry),
+                { rank, hc_dim }, flags);
+        entry.norm_blend  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_S, "weight", il_entry),
+                { n_embd, hc }, flags);
+        entry.norm_anchor = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_A, "weight", il_entry),
+                { n_embd, hc }, flags);
+
+        load_gates(entry.g_delta, il_entry, LLM_TENSOR_LOOP_ENTRY_G_MIX_BASE, LLM_TENSOR_LOOP_ENTRY_G_MIX_PASS,
+                LLM_TENSOR_LOOP_ENTRY_G_MIX_REM);
+
+        if (is_attn) {
+            load_gates(entry.g_blend, il_entry, LLM_TENSOR_LOOP_ENTRY_G_OPEN_BASE,
+                    LLM_TENSOR_LOOP_ENTRY_G_OPEN_PASS, LLM_TENSOR_LOOP_ENTRY_G_OPEN_REM);
+
+            load_attn(entry.attn, il_entry, LLM_TENSOR_LOOP_ENTRY_QUERY, LLM_TENSOR_LOOP_ENTRY_KEY,
+                    LLM_TENSOR_LOOP_ENTRY_Q_PASS_EMB, LLM_TENSOR_LOOP_ENTRY_Q_REM_EMB,
+                    LLM_TENSOR_LOOP_ENTRY_SLOT_BIAS, LLM_TENSOR_LOOP_ENTRY_FIRST_BIAS);
+        } else {
+            load_gates(entry.g_blend, il_entry, LLM_TENSOR_LOOP_ENTRY_G_STATE_BASE,
+                    LLM_TENSOR_LOOP_ENTRY_G_STATE_PASS, LLM_TENSOR_LOOP_ENTRY_G_STATE_REM);
+        }
     }
 }
 

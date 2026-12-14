@@ -1259,6 +1259,36 @@ struct llm_graph_context {
     llm_graph_amax_src1 build_amax_src1_f16(
               ggml_tensor * cur) const;
 
+    // the carry of a looped model, at the two places a carry has: the stage that starts an extra pass off
+    // the state that entered the core and the states the passes before it left, and the fold of the passes
+    // before into this one that the file puts at set points inside the core. ip is the pass being started or
+    // run (0 for the first extra pass), ir the passes still to run after it. a carried residual is the wide
+    // [n_embd, hc, n_tokens] stream whatever hc the file's carry tensors were cut at, so the model that runs
+    // it keeps its own residual shape and simply presents it here
+    ggml_tensor * build_loop_entry(
+                ggml_tensor * anchor,
+                const std::vector<ggml_tensor *> & exits,
+                        int   il,
+                uint32_t      ip,
+                uint32_t      ir);
+
+    ggml_tensor * build_loop_mixer(
+                ggml_tensor * x,
+                const std::vector<ggml_tensor *> & prev,
+                        int   il,
+                uint32_t      ip,
+                uint32_t      ir);
+
+    // the attention an `attn` carry runs over the states of the passes before it: candidate 0 is the state
+    // the fold stands in, the rest are states earlier passes left, each rescaled to that state's own scale
+    ggml_tensor * build_loop_blend(
+                const struct llama_layer_loop_attn & w,
+                ggml_tensor * self,
+                const std::vector<ggml_tensor *> & cand,
+                        int   il,
+                uint32_t      ip,
+                uint32_t      ir);
+
     ggml_tensor * build_norm(
              ggml_tensor * cur,
              ggml_tensor * mw,
