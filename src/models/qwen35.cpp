@@ -40,6 +40,15 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
             && ml.get_key(LLM_KV_LOOP_COUNT, n_passes,   false)) {
         hparams.expand_loop_slots(core_start, core_end, n_passes);
     }
+
+    // what the passes hand to each other: the shared carry keys, and the shared maths runs `fixed` and `flat`
+    // over this model's one residual stream. an `attn` carry says nothing here yet, and a file naming one is
+    // refused rather than run as a model that has none
+    load_loop_carry_hparams(ml);
+
+    if (hparams.loop.carry == LLAMA_LOOP_CARRY_ATTN) {
+        throw std::runtime_error(format("%s: loop carry 'attn' has no maths here to run it", arch_name().c_str()));
+    }
 }
 
 void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
@@ -154,6 +163,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     for (int i = 0; i < (int) hparams.n_layer_main(); ++i) {
         load_block_trunk(i, trunk_flags);
     }
+
+    // the carry's weights, cut for one residual stream: hc = 1
+    load_loop_carry(ml, 1, trunk_flags);
     for (uint32_t i = 0; i < hparams.n_layer_nextn; ++i) {
         load_block_mtp(hparams.layer_nextn(i), hparams.layer_nextn_stored(i));
     }
@@ -169,6 +181,7 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const ll
 llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
+    const int64_t n_embd      = hparams.n_embd;
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -184,8 +197,58 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // a carried loop restarts each core pass from the state that entered the core, opened onto the state the
+    // pass before it left, and folds that state into the core layers the file named before they run. the model
+    // runs one residual stream, so the carry sees it as [n_embd, 1, n_tokens] - reshapes of the same rows
+    ggml_tensor * h_anchor = nullptr;
+    std::vector<ggml_tensor *> h_exits;
+
+    const bool carry_on = hparams.loop.carry == LLAMA_LOOP_CARRY_FIXED
+                       || hparams.loop.carry == LLAMA_LOOP_CARRY_FLAT;
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int istep = 0; istep < n_layer; ++istep) {
+        const int il = hparams.trunk_slot(istep);
+
+        if (carry_on && hparams.is_pass_entry(istep)) {
+            if (h_anchor == nullptr) {
+                h_anchor = inpL;
+            } else {
+                GGML_ASSERT(!h_exits.empty());
+
+                const uint32_t ip = hparams.loop_pass(istep) - 1;
+                const uint32_t ir = hparams.loop.passes - 1 - hparams.loop_pass(istep);
+
+                switch (hparams.loop.carry) {
+                    case LLAMA_LOOP_CARRY_FIXED:
+                        inpL = ggml_add(ctx0, h_anchor,
+                                ggml_scale(ctx0, ggml_sub(ctx0, h_exits.back(), h_anchor), hparams.loop.carry_gain));
+                        break;
+                    case LLAMA_LOOP_CARRY_FLAT:
+                        inpL = ggml_reshape_2d(ctx0,
+                                build_loop_entry(ggml_reshape_3d(ctx0, h_anchor, n_embd, 1, inpL->ne[1]),
+                                    h_exits, il, ip, ir),
+                                n_embd, inpL->ne[1]);
+                        break;
+                    default:
+                        GGML_ABORT("%s: carry kind %d has no maths in this model\n", __func__,
+                                (int) hparams.loop.carry);
+                }
+                cb(inpL, "carry_entry", il);
+            }
+        }
+
+        if (carry_on && model.layers[il].loop_mixer.lowrank_a != nullptr && hparams.loop_pass(istep) > 0) {
+            GGML_ASSERT(!h_exits.empty());
+
+            const uint32_t ip = hparams.loop_pass(istep) - 1;
+            const uint32_t ir = hparams.loop.passes - 1 - hparams.loop_pass(istep);
+
+            inpL = ggml_reshape_2d(ctx0,
+                    build_loop_mixer(ggml_reshape_3d(ctx0, inpL, n_embd, 1, inpL->ne[1]), h_exits, il, ip, ir),
+                    n_embd, inpL->ne[1]);
+        }
+
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -204,7 +267,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (istep == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -230,6 +293,10 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
+
+        if (carry_on && hparams.is_pass_exit(istep)) {
+            h_exits.push_back(ggml_reshape_3d(ctx0, cur, n_embd, 1, cur->ne[1]));
+        }
 
         // Input for next layer
         inpL = cur;
