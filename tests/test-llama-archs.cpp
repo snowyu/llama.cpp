@@ -450,8 +450,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
     } else if (arch == LLM_ARCH_QWEN35) {
         // three linear layers and one full-attention layer: the loop repeats a linear layer and the attention
-        // layer, so both kinds of per-slot cache run in the extra pass
-        n_layer = 4;
+        // layer, so both kinds of per-slot cache run in the extra pass. the nextn block keeps its file block
+        // while a loop moves its slot to after the trunk's
+        n_layer = 5;
+        n_nextn = 1;
     } else if (arch == LLM_ARCH_QWEN4EXP) {
         // prelude 0, core 1 and 2 run twice, coda 3, and a nextn layer that keeps its own block
         n_layer = 5;
