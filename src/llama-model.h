@@ -1248,6 +1248,13 @@ struct llama_model_base : public llama_model {
     void load_arch_hparams(llama_model_loader & ml) override = 0;
     void load_arch_tensors(llama_model_loader & ml) override = 0;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override = 0;
+
+    // the carry of a looped model: the keys it names and the weights it stores, shared by every architecture
+    // that runs the shared carry maths (build_loop_entry / build_loop_mixer in llm_graph_context). hc is the
+    // number of residual streams the model runs its carry over - the file's carry tensors are cut at the same
+    // number - and flags are the load flags of the trunk layers the carry hangs on
+    void load_loop_carry_hparams(llama_model_loader & ml);
+    void load_loop_carry(llama_model_loader & ml, const int64_t hc, const int flags);
 };
 
 const char * llm_type_name(llm_type type);
