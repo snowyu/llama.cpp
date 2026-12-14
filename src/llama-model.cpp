@@ -2068,9 +2068,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         // a cache slot that runs a stored layer again uses that layer's weights, and keeps its own KV and
-        // recurrent state. copy from the end: a shared slot can itself be where a layer was stored
+        // recurrent state. the source is the slot that stores the layer: a loop moves the slot of the nextn
+        // block, and the layer it runs is not the one its slot number names
         for (int il = (int) n_layer_all - 1; il >= 0; --il) {
-            const int phys = hparams.layer_phys(il);
+            const int phys = hparams.slot_for_stored(hparams.layer_phys(il));
             if (phys != il) {
                 layers[il] = layers[phys];
             }

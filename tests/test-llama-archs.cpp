@@ -1165,6 +1165,24 @@ static void check_saved_layers(const std::string & path, const llm_arch arch, co
         throw std::runtime_error("the saved model lost the number of nextn layers");
     }
 
+    // a model that holds nextn weights has to save them: the nextn block keeps the number the file gave it,
+    // wherever a loop moved the slot that runs it
+    if (llama_model_n_layer_nextn(model) > 0) {
+        const std::string attn_q = string_format("blk.%d.attn_q.weight", (int) n_stored - 1);
+        if (gguf_find_tensor(gguf.get(), attn_q.c_str()) < 0) {
+            throw std::runtime_error(string_format("the saved model has no %s", attn_q.c_str()));
+        }
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            for (const char * branch : { "nextn.eh_proj", "nextn.enorm", "nextn.hnorm", "nextn.hc_head_norm",
+                    "nextn.hc_head_down", "nextn.hc_head_up" }) {
+                const std::string name = string_format("blk.%d.%s.weight", (int) n_stored - 1, branch);
+                if (gguf_find_tensor(gguf.get(), name.c_str()) < 0) {
+                    throw std::runtime_error(string_format("the saved model has no %s", name.c_str()));
+                }
+            }
+        }
+    }
+
     if (arch == LLM_ARCH_QWEN4EXP) {
         // the carry's tensor names are a fact standard of the carriers published outside this repo: a model
         // asking for names of its own loads its fixtures and loads nothing a real carrier can feed it
@@ -1997,6 +2015,21 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     test_ok = false;
                                     status_roundtrip = "\033[1;31mFAIL\033[0m";
                                     break;
+                                }
+                            }
+
+                            // the MTP graph runs in the slot the nextn layer moved to: building it off the reloaded
+                            // file is how the weights a looped model reads back from its own file are put to use
+                            if (arch == LLM_ARCH_QWEN4EXP) {
+                                llama_context_params mtp_params = llama_context_default_params();
+                                mtp_params.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+                                mtp_params.n_ctx           = 0;
+                                mtp_params.n_threads       = 4;
+                                mtp_params.n_threads_batch = 4;
+                                // building the graph is the check: it runs the nextn block in the slot the loop
+                                // moved it to, from the tensors the reloaded file carries
+                                if (!llama_init_from_model(model_and_ctx_roundtrip.first.get(), mtp_params)) {
+                                    throw std::runtime_error("failed to create the MTP context");
                                 }
                             }
                         }
