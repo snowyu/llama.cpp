@@ -882,8 +882,16 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     CUDA_CHECK(cudaEventRecord(as.event_call, side));
 
 #if CUDART_VERSION >= 13040
-    // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
-    CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
+    static const bool host_task_spin = []() {
+        int drv = 0;
+        return cuDriverGetVersion(&drv) == CUDA_SUCCESS && drv >= 13040;
+    }();
+    if (host_task_spin) {
+        // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
+        CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
+    } else {
+        CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
+    }
 #else
     CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
 #endif // CUDART_VERSION >= 13040
