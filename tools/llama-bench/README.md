@@ -40,6 +40,8 @@ options:
 
 test parameters:
   -m, --model <filename>                    (default: models/7B/ggml-model-q4_0.gguf)
+  --shard, --ple <filename>                 extra GGUF shards for the model, comma separated
+                                            (default: unused)
   -hf, -hfr, --hf-repo <user>/<model>[:quant] Hugging Face model repository; quant is optional, case-insensitive
                                             default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.
                                             example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M
