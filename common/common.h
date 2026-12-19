@@ -928,6 +928,9 @@ inline size_t string_find_partial_stop(std::string_view str, std::string_view st
 }
 
 bool string_parse_kv_override(const char * data, std::vector<llama_model_kv_override> & overrides);
+
+// split one CSV row, honoring quoted fields and escaped quotes, e.g. value1,"value, with, commas",value4
+std::vector<std::string> common_parse_csv_row(const std::string & value);
 void string_process_escapes(std::string & input);
 
 std::string string_from(bool value);
