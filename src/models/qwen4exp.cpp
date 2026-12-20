@@ -369,7 +369,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             }
 
             if (ne[0] != rank || ne[1] < 1) {
-                throw std::runtime_error(format("%s is [" PRId64 ", " PRId64 "], not [" PRId64 ", rows]",
+                throw std::runtime_error(format("%s is [%" PRId64 ", %" PRId64 "], not [%" PRId64 ", rows]",
                         tn(base, "lora_pass", lifile).str().c_str(), ne[0], ne[1], rank));
             }
 
