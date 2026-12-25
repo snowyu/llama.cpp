@@ -3274,6 +3274,13 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 32u*model.hparams.n_layer_all;
     }
 
+    // a loop builds each core layer's graph once per pass while n_tensors counts every tensor once, so the
+    // per-tensor estimate misses the repeats: scale it by the passes, generous outside the core and cheap
+    // in graph metadata
+    if (model.hparams.loop.passes > 1) {
+        res *= model.hparams.loop.passes;
+    }
+
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
     // models with few tensors per layer (e.g. fused QKV)
