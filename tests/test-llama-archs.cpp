@@ -1156,6 +1156,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_MINICPM5_MOE) {
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 3.66f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
+        // the MoE cache rows must fit several expert slots of one token in their KiB budgets: keep the experts small
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, uint32_t(96));
     }
 
     if (arch == LLM_ARCH_BEAM) {
