@@ -517,7 +517,9 @@ llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_m
         res.attn = [this](uint32_t il) { return hparams.is_nextn_slot(il); };
         res.recr = [](uint32_t)        { return false; };
         if (res.idx) {
-            res.idx = [this](uint32_t il) { return hparams.is_nextn_slot(il); };
+            res.idx = [this](uint32_t il) {
+                return hparams.is_nextn_slot(il) && hparams.dsv4_compress_ratios[il] > 0;
+            };
         }
     }
 
@@ -910,8 +912,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // the draft memory has no recurrent layer, but its input still has to be allocated
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
 
+    // an input has to be consumed to get a buffer: the draft runs one layer, so its own compress ratio says
+    // whether its attention reads the k-pool indexer at all
     llm_graph_input_kpool * inp_kpool = nullptr;
-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
+    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb);

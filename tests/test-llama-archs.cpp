@@ -1,4 +1,5 @@
 #include "common.h"
+#include "speculative.h"
 #include "log.h"
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-backend-impl.h"
@@ -1631,6 +1632,108 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// what the model's own nextn block drafts while a loop runs its trunk slots more than once: the draft graph
+// has to build and run over the looped KV, and a drafted window verified against the real tokens has to
+// land the logits of the same decode without drafts
+static double check_mtp_draft(llama_model * model, const std::vector<llama_token> & tokens,
+        const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens = tokens.size();
+
+    common_params params;
+    params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.speculative.draft.n_max = 2;
+
+    llama_context_params cparams_tgt = llama_context_default_params();
+    cparams_tgt.n_ctx           = 0;
+    cparams_tgt.n_threads       = 4;
+    cparams_tgt.n_threads_batch = 4;
+    cparams_tgt.n_ubatch        = 64;
+
+    llama_context_ptr lctx(llama_init_from_model(model, cparams_tgt));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama model context");
+    }
+    params.speculative.draft.ctx_tgt = lctx.get();
+
+    // the MTP context runs the model's nextn blocks over the target's weights and compute buffers
+    llama_context_params cparams_dft = llama_context_default_params();
+    cparams_dft.n_ctx           = llama_n_ctx(lctx.get());
+    cparams_dft.n_threads       = 4;
+    cparams_dft.n_threads_batch = 4;
+    cparams_dft.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+    cparams_dft.ctx_other       = lctx.get();
+
+    llama_context_ptr lctx_dft(llama_init_from_model(model, cparams_dft));
+    if (!lctx_dft) {
+        throw std::runtime_error("failed to create the MTP context");
+    }
+    params.speculative.draft.ctx_dft = lctx_dft.get();
+
+    common_speculative_ptr spec(common_speculative_init(params.speculative, 1));
+    if (!spec) {
+        throw std::runtime_error("failed to create the speculative context");
+    }
+
+    // prefill first, with the hook on every ubatch, and only then open the generation: the draft reads the
+    // target's hidden rows, so it has to see the prompt the way the server saw it
+    const llama_tokens prompt(tokens.begin(), tokens.begin() + n_tokens/2);
+
+    common_batch batch(lctx.get());
+    for (uint32_t pos = 0; pos < prompt.size(); pos++) {
+        batch.add(tokens[pos], pos, 0, true);
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode the prompt");
+    }
+    if (!common_speculative_process(spec.get(), batch)) {
+        throw std::runtime_error("the speculative hook refused the prompt batch");
+    }
+    common_speculative_begin(spec.get(), 0, prompt);
+
+    std::vector<float> logits;
+    std::vector<float> ref;
+    size_t n_drafted = 0;
+
+    for (uint32_t pos = prompt.size(); pos < n_tokens; ) {
+        llama_tokens draft;
+        common_speculative_draft_params & dp = common_speculative_get_draft_params(spec.get(), 0);
+        dp.drafting = true;
+        dp.pos0     = (llama_pos) pos;
+        dp.id_last  = tokens[pos - 1];
+        dp.prompt   = &prompt;
+        dp.result   = &draft;
+        common_speculative_draft(spec.get());
+        n_drafted += draft.size();
+
+        const uint32_t n_verify = std::min<uint32_t>(1 + (uint32_t) draft.size(), n_tokens - pos);
+        batch.clear();
+        for (uint32_t i = 0; i < n_verify; i++) {
+            batch.add(tokens[pos + i], pos + i, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to verify the drafted window");
+        }
+
+        for (uint32_t i = 0; i < n_verify; i++) {
+            const float * row = llama_get_logits_ith(lctx.get(), i);
+            logits.insert(logits.end(), row, row + n_vocab);
+            ref.insert(ref.end(), logits_ref.begin() + (size_t) (pos + i)*n_vocab,
+                                 logits_ref.begin() + (size_t) (pos + i + 1)*n_vocab);
+        }
+
+        common_speculative_accept(spec.get(), 0, n_verify);
+        pos += n_verify;
+        common_speculative_process(spec.get(), batch);
+    }
+
+    if (n_drafted == 0) {
+        throw std::runtime_error("the MTP draft produced no tokens - the draft graph never ran");
+    }
+
+    return nmse(ref, logits);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -2232,6 +2335,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        // an MTP draft over a trunk whose cache slots repeat: the looped archs whose fixture
+                        // stores a nextn block
+                        if ((arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_mtp = check_mtp_draft(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(nmse_mtp <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (mtp)";
                                 }
                                 test_ok = false;
                             }
