@@ -16,6 +16,26 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
         hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
     }
+
+    // the loop runs a core of the stored layers more than once; the shared geometry copies each layer's
+    // layout onto the slots the loop adds, and the loader aliases their weights by loop.slot_phys
+    uint32_t core_start = 0;
+    uint32_t core_end   = 0;
+    uint32_t n_passes   = 0;
+    if (ml.get_key(LLM_KV_LOOP_START, core_start, false)
+            && ml.get_key(LLM_KV_LOOP_END,   core_end,   false)
+            && ml.get_key(LLM_KV_LOOP_COUNT, n_passes,   false)) {
+        hparams.expand_loop_slots(core_start, core_end, n_passes);
+    }
+
+    // the only carry with maths over this model's one residual stream is the parameter-free fixed one: a
+    // file naming another kind is refused rather than run as a model that carries nothing
+    load_loop_carry_hparams(ml);
+    if (hparams.loop.carry != LLAMA_LOOP_CARRY_FIXED && hparams.loop.carry != LLAMA_LOOP_CARRY_NONE) {
+        throw std::runtime_error(format("%s: loop carry '%s' has no maths here to run it", arch_name().c_str(),
+                llama_loop_carry_name(hparams.loop.carry)));
+    }
+
     type = LLM_TYPE_UNKNOWN;
 }
 
@@ -36,7 +56,8 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
 
     const int64_t n_ff_exp = hparams.n_ff_exp();
 
-    for (int i = 0; i < n_layer; ++i) {
+    // tensors are stored once per layer; the slots the loop adds alias them by loop.slot_phys in the loader
+    for (int i = 0; i < (int) hparams.n_layer_main(); ++i) {
         auto & layer = layers[i];
 
         // attention pre-normalization
@@ -97,8 +118,36 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
 
     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
 
-    for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = inpL;
+    // a carried loop restarts each core pass from the state that entered the core, opened onto the state the
+    // pass before it left. the model runs one residual stream, so the carry sees it as [n_embd, 1, n_tokens]
+    ggml_tensor * h_anchor = nullptr;
+    std::vector<ggml_tensor *> h_exits;
+
+    const bool carry_on = hparams.loop.carry == LLAMA_LOOP_CARRY_FIXED;
+
+    // target features for a drafter are indexed by layer visit, not by cache slot
+    int visit = 0;
+
+    for (int istep = 0; istep < n_layer; ++istep) {
+        const int il = hparams.trunk_slot(istep);
+
+        res->t_layer_inp[visit++] = inpL;
+
+        if (carry_on && hparams.is_pass_entry(istep)) {
+            if (h_anchor == nullptr) {
+                h_anchor = inpL;
+            } else {
+                GGML_ASSERT(!h_exits.empty());
+
+                const uint32_t n_tokens = inpL->ne[1];
+                ggml_tensor * anchor = ggml_reshape_3d(ctx0, h_anchor, n_embd, 1, n_tokens);
+                inpL = ggml_reshape_2d(ctx0,
+                        ggml_add(ctx0, anchor,
+                            ggml_scale(ctx0, ggml_sub(ctx0, h_exits.back(), anchor), hparams.loop.carry_gain)),
+                        n_embd, n_tokens);
+                cb(inpL, "carry_entry", il);
+            }
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -141,7 +190,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
             cb(cur, "attn_o_proj", il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (istep == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -198,12 +247,19 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
         }
 
         cur = ggml_add(ctx0, cur, ffn_inp);
+
+        if (carry_on && hparams.is_pass_exit(istep)) {
+            h_exits.push_back(ggml_reshape_3d(ctx0, cur, n_embd, 1, cur->ne[1]));
+        }
+
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
         // input for next layer
         inpL = cur;
     }
+
+    GGML_ASSERT(visit == n_layer);
 
     cur = inpL;
 

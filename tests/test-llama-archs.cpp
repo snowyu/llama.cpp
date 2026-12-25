@@ -283,6 +283,7 @@ static bool host_experts_test(const llm_arch arch) {
         case LLM_ARCH_DEEPSEEK2:
         // the looped MoE has cache slots that share one layer's weights: the cache must hold it once
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_MINICPM5_MOE:
             return true;
         default:
             return false;
@@ -433,7 +434,7 @@ static std::vector<std::pair<std::string, std::vector<int64_t>>> qwen4exp_lora_d
 }
 
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0,
-        const bool qwen4exp_lora = true, const char * qwen35_carry = "flat", const float qwen35_gain = 0.5f) {
+        const bool qwen4exp_lora = true, const char * loop_carry = nullptr, const float loop_gain = 0.5f) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -837,15 +838,32 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
         ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
         ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
-        if (qwen35_carry == nullptr) {
+        const char * kind = loop_carry == nullptr ? "flat" : loop_carry;
+        if (0 == strcmp(kind, "none")) {
             // loop keys alone: the passes run on from where the pass before them ended
-        } else if (0 == strcmp(qwen35_carry, "fixed")) {
+        } else if (0 == strcmp(kind, "fixed")) {
             ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "fixed");
-            ms.add_kv(LLM_KV_LOOP_CARRY_GAIN, qwen35_gain);
+            ms.add_kv(LLM_KV_LOOP_CARRY_GAIN, loop_gain);
         } else {
-            ms.add_kv(LLM_KV_LOOP_CARRY_KIND, "flat");
+            ms.add_kv(LLM_KV_LOOP_CARRY_KIND, kind);
             ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
             ms.add_kv(LLM_KV_LOOP_BANK_ROWS,  uint32_t(3));
+        }
+    }
+
+    if (arch == LLM_ARCH_MINICPM5_MOE) {
+        // the loop re-runs the model's one MoE layer: the extra slots share its grouped and shared experts,
+        // which is the case the MoE cache and the layer splits have to keep straight. only the fixed carry
+        // has maths here, so the kind defaults to it and the file names no carry tensors
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        const char * kind = loop_carry == nullptr ? "fixed" : loop_carry;
+        if (0 != strcmp(kind, "none")) {
+            ms.add_kv(LLM_KV_LOOP_CARRY_KIND, kind);
+            if (0 == strcmp(kind, "fixed")) {
+                ms.add_kv(LLM_KV_LOOP_CARRY_GAIN, loop_gain);
+            }
         }
     }
 
@@ -1227,7 +1245,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         gguf_add_tensor(ms.gguf_ctx, &t);
     }
 
-    if (arch == LLM_ARCH_QWEN35 && 0 == strcmp(qwen35_carry ? qwen35_carry : "flat", "flat")) {
+    if (arch == LLM_ARCH_QWEN35 && 0 == strcmp(loop_carry ? loop_carry : "flat", "flat")) {
         // the same carry, over this model's one residual stream: entry at the core's first layer (2), fold at
         // the core's attention layer (3)
         for (const auto & decl : loop_carry_decls(2, 3, n_embd, 1, 8, 3)) {
@@ -2058,16 +2076,19 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     // a fixed carry folds one residual stream with no weights of its own: gain 0 restarts every pass on the
     // state that entered the core, gain 1 runs on like the loop carrying nothing, and a middle gain sits
     // between them. the folding is pure graph shape, so a mismatched view aborts the build
-    if (arch_matches(arch_filter, LLM_ARCH_QWEN35)) {
-        const auto run_qwen35 = [&](const char * kind, float gain) {
-            gguf_context_ptr ctx = get_gguf_ctx(LLM_ARCH_QWEN35, false, 0, true, kind, gain);
+    for (const llm_arch fold_arch : { LLM_ARCH_QWEN35, LLM_ARCH_MINICPM5_MOE }) {
+        if (!arch_matches(arch_filter, fold_arch)) {
+            continue;
+        }
+        const auto run_fold = [&](const char * kind, float gain) {
+            gguf_context_ptr ctx = get_gguf_ctx(fold_arch, moe_mandatory(fold_arch), 0, true, kind, gain);
             std::pair<llama_model_ptr, llama_context_ptr> mc = get_model_and_ctx(ctx.get(), nullptr, seed, stdev, {});
             return get_logits(mc.first.get(), mc.second.get(), tokens);
         };
-        const std::vector<float> anchor = run_qwen35(nullptr, 0.f);
-        const std::vector<float> zero   = run_qwen35("fixed", 0.f);
-        const std::vector<float> half   = run_qwen35("fixed", 0.5f);
-        const std::vector<float> full   = run_qwen35("fixed", 1.f);
+        const std::vector<float> anchor = run_fold("none", 0.f);
+        const std::vector<float> zero   = run_fold("fixed", 0.f);
+        const std::vector<float> half   = run_fold("fixed", 0.5f);
+        const std::vector<float> full   = run_fold("fixed", 1.f);
         const bool gain_moves = half.size() != zero.size() ||
             0 != memcmp(half.data(), zero.data(), half.size() * sizeof(float));
         const double nmse_full = nmse(anchor, full);
@@ -2076,8 +2097,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             n_failed += !gain_moves + !(nmse_full < 1e-6);
             all_ok = false;
         }
-        LOG("qwen35 fixed carry: gain moves the passes %s, gain 1 runs on like no carry (nmse %.2e) %s\n",
-                gain_moves ? "OK" : "NOT", nmse_full, nmse_full < 1e-6 ? "OK" : "FAIL");
+        LOG("%s fixed carry: gain moves the passes %s, gain 1 runs on like no carry (nmse %.2e) %s\n",
+                llama_arch_name(fold_arch), gain_moves ? "OK" : "NOT", nmse_full, nmse_full < 1e-6 ? "OK" : "FAIL");
     }
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN) {
