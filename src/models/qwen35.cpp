@@ -231,16 +231,22 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
                 const uint32_t ip = hparams.loop_pass(istep) - 1;
                 const uint32_t ir = hparams.loop.passes - 1 - hparams.loop_pass(istep);
 
+                // the exits arrive as [n_embd, 1, n_tokens] (one stream per the comment above), so the anchor
+                // joins the carry maths in the same shape and the sum goes back to the 2D stream the trunk runs
+                const uint32_t n_tokens = inpL->ne[1];
+                ggml_tensor * anchor = ggml_reshape_3d(ctx0, h_anchor, n_embd, 1, n_tokens);
+
                 switch (hparams.loop.carry) {
                     case LLAMA_LOOP_CARRY_FIXED:
-                        inpL = ggml_add(ctx0, h_anchor,
-                                ggml_scale(ctx0, ggml_sub(ctx0, h_exits.back(), h_anchor), hparams.loop.carry_gain));
+                        inpL = ggml_reshape_2d(ctx0,
+                                ggml_add(ctx0, anchor,
+                                    ggml_scale(ctx0, ggml_sub(ctx0, h_exits.back(), anchor), hparams.loop.carry_gain)),
+                                n_embd, n_tokens);
                         break;
                     case LLAMA_LOOP_CARRY_FLAT:
                         inpL = ggml_reshape_2d(ctx0,
-                                build_loop_entry(ggml_reshape_3d(ctx0, h_anchor, n_embd, 1, inpL->ne[1]),
-                                    h_exits, il, ip, ir),
-                                n_embd, inpL->ne[1]);
+                                build_loop_entry(anchor, h_exits, il, ip, ir),
+                                n_embd, n_tokens);
                         break;
                     default:
                         GGML_ABORT("%s: carry kind %d has no maths in this model\n", __func__,
