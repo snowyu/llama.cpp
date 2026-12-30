@@ -2092,8 +2092,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
 
-    // Place each set of weights once. Extra KV slots reuse the original layer and device.
-    const int n_layer_all = llama_model_n_layer_offload(this);
+    // every cache slot, stored layers and the extra passes' aliases alike; the weights themselves are placed
+    // once, by the visit map fold below
+    const int n_layer_all = hparams.n_layer_all;
     const int n_gpu_layers = this->n_gpu_layers();
 
     const bool use_mmap_buffer = true;
@@ -3584,8 +3585,8 @@ int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
 }
 
-int32_t llama_model_n_layer_offload(const llama_model * model) {
-    return model->n_layer_offload();
+uint32_t llama_model_n_layer_offload(const llama_model * model) {
+    return (uint32_t) model->n_layer_offload();
 }
 
 void llama_model_layer_visits(const llama_model * model, uint32_t * visits, uint32_t n) {

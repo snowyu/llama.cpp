@@ -48,10 +48,6 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
-// number of layers that hold weights, the unit of n_gpu_layers and tensor_split
-// smaller than llama_model_n_layer() for looped architectures whose extra cache slots alias other layers
-LLAMA_API int32_t llama_model_n_layer_offload(const struct llama_model * model);
-
 // how many times the model runs the weights of each layer that holds weights, n = llama_model_n_layer_offload()
 // a model without a loop runs each layer once, the core of a looped model runs its layers once per pass
 LLAMA_API void llama_model_layer_visits(const struct llama_model * model, uint32_t * visits, uint32_t n);
