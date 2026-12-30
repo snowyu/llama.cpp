@@ -86,7 +86,7 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
         hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
         hparams.n_layer_all += loop_end - loop_start;
-        for (uint32_t slot = n_phys; slot < n_layer_all; ++slot) {
+        for (uint32_t slot = n_phys; slot < hparams.n_layer_all; ++slot) {
             const uint32_t il = loop_start + slot - n_phys;
             hparams.n_head_arr[slot]        = hparams.n_head_arr[il];
             hparams.n_head_kv_arr[slot]     = hparams.n_head_kv_arr[il];
@@ -102,11 +102,11 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
     // cache all read it. GLM-LOOP keeps no loop geometry of its own; it runs its second pass through the
     // slots appended above, so it aliases them to the core itself
     if (arch == LLM_ARCH_GLM_LOOP) {
-        hparams.loop.n_phys     = n_layer();
+        hparams.loop.n_phys     = n_phys;
         hparams.loop.core_start = loop_start;
         hparams.loop.core_end   = loop_end;
         hparams.loop.passes     = 2;
-        hparams.alias_loop_slots(loop_start, loop_end);
+        hparams.alias_loop_slots(n_phys, loop_start, loop_end);
     }
 
     switch (n_phys - hparams.n_layer_nextn) {

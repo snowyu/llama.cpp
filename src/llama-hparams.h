@@ -637,7 +637,7 @@ struct llama_hparams {
 
     // make the cache slots after the stored layers repeat [core_start, core_end): the visit map alone,
     // for an architecture that runs its extra pass in its own graph and keeps no loop geometry
-    void alias_loop_slots(uint32_t core_start, uint32_t core_end);
+    void alias_loop_slots(uint32_t n_stored, uint32_t core_start, uint32_t core_end);
 
     // one past the highest layer that holds weights, cache slots excluded
     uint32_t n_layer_offload() const;

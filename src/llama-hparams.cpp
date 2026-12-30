@@ -387,18 +387,20 @@ int llama_hparams::layer_phys(int il) const {
     GGML_ABORT("%s: il (%d) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all);
 }
 
-void llama_hparams::alias_loop_slots(uint32_t core_start, uint32_t core_end) {
+void llama_hparams::alias_loop_slots(uint32_t n_stored, uint32_t core_start, uint32_t core_end) {
     // fills the visit map for an arch whose file stores one set of layers and whose graph walks extra slots
-    // that repeat the core. expand_loop_slots is the owner for a model with loop geometry; an aliasing arch
-    // has none, and default_loop_geometry leaves the map to it once n_phys says the model added slots itself
+    // that repeat the core: the slots it appended to n_layer_all run the core again. expand_loop_slots is
+    // the owner for an arch with loop geometry; an aliasing arch has none and keeps no nextn layers
     GGML_ASSERT(!loop.declared);
-    GGML_ASSERT(core_start < core_end && core_end <= n_layer());
+    GGML_ASSERT(core_start < core_end && core_end <= n_stored && n_stored <= n_layer_all);
+
+    loop.declared = true; // the arch read the loop keys and runs them: the load guard accepts the file
 
     for (uint32_t slot = 0; slot < n_layer_all; ++slot) {
         loop.slot_phys[slot] = slot;
     }
-    for (uint32_t slot = n_layer(); slot < n_layer_all; ++slot) {
-        loop.slot_phys[slot] = core_start + (slot - n_layer()) % (core_end - core_start);
+    for (uint32_t slot = n_stored; slot < n_layer_all; ++slot) {
+        loop.slot_phys[slot] = core_start + (slot - n_stored) % (core_end - core_start);
     }
 }
 
