@@ -760,20 +760,18 @@ void llama_hparams::set_loop_slots(uint32_t n_phys, uint32_t passes, const uint3
 }
 
 void llama_hparams::default_loop_geometry() {
-    if (loop.n_phys == 0) {
-        loop.n_phys     = n_layer();
-        loop.core_start = 0;
-        loop.core_end   = n_layer();
-        loop.passes     = 1;
-        loop.n_stored   = n_layer_all;
+    if (loop.declared) {
+        return; // the arch built the visit map in load_arch_hparams (expand/set/alias_loop_slots)
+    }
 
-        // an arch that appended repeating slots filled the map in load_arch_hparams; fill the identity only
-        // where it did not, so a slot alias never runs into the default below and overwrites it
-        if (n_layer_all == n_layer()) {
-            for (uint32_t il = 0; il < n_layer_all; ++il) {
-                loop.slot_phys[il] = il;
-            }
-        }
+    loop.n_phys     = n_layer();
+    loop.core_start = 0;
+    loop.core_end   = n_layer();
+    loop.passes     = 1;
+    loop.n_stored   = n_layer_all;
+
+    for (uint32_t il = 0; il < n_layer_all; ++il) {
+        loop.slot_phys[il] = il;
     }
 }
 
