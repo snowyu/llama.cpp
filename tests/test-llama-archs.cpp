@@ -52,6 +52,47 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
     return mse_a_b / mse_a_0;
 }
 
+// a loop's low-rank branch bypasses one trunk linear and must read exactly its input: a wrong input
+// shifts values on a single device, where every nmse arm compares the model against itself
+static void check_loop_lora_inputs(llama_context * ctx) {
+    const uint32_t n_seq_max = (uint32_t) llama_n_seq_max(ctx);
+    ggml_cgraph * gf = llama_graph_reserve(ctx, n_seq_max, n_seq_max, n_seq_max);
+    if (gf == nullptr) {
+        throw std::runtime_error("failed to reserve a graph to inspect");
+    }
+
+    const auto ends_with = [] (const char * name, const char * suffix) {
+        const size_t n = strlen(name), m = strlen(suffix);
+        return n >= m && strcmp(name + n - m, suffix) == 0;
+    };
+
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * lora = ggml_graph_node(gf, i);
+        if (lora->op != GGML_OP_MUL_MAT || lora->src[0] == nullptr || !ends_with(ggml_get_name(lora->src[0]), ".lora_a")) {
+            continue;
+        }
+
+        const char * lora_name = ggml_get_name(lora->src[0]);
+        std::string weight(lora_name, strlen(lora_name) - strlen(".lora_a"));
+        weight += ".weight";
+
+        // the branch is built right after the linear it extends; pair them by graph order, so a weight
+        // run by several loop slots is compared against that same slot's input
+        const ggml_tensor * linear = nullptr;
+        for (int j = i - 1; j >= 0; --j) {
+            const ggml_tensor * node = ggml_graph_node(gf, j);
+            if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && weight == ggml_get_name(node->src[0])) {
+                linear = node;
+                break;
+            }
+        }
+        if (linear == nullptr || linear->src[1] != lora->src[1]) {
+            throw std::runtime_error(std::string(lora_name) + " does not read the input of " + weight);
+        }
+    }
+}
+
 struct tensor_data_params {
     size_t seed;
     float  stdev;
@@ -2314,6 +2355,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 snprintf(nmse_str, sizeof(nmse_str), "(tier)");
                             }
                         }
+
+                        // the low-rank branches must read the inputs of the lines they extend
+                        check_loop_lora_inputs(model_and_ctx_dev.second.get());
 
                         // chunked decode matches a single batch only with causal attention over a memory
                         llama_context * lctx_dev = model_and_ctx_dev.second.get();
