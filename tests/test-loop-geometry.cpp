@@ -473,6 +473,35 @@ int main() {
         printf("%-40s | ok\n", "no loop");
     }
 
+    // the default for a nextn file runs after the arch took its nextn layers: n_layer_all no longer
+    // equals n_layer(), and the identity must still cover every slot the file describes - the saver
+    // dedups by tensor pointer, so a zeroed visit map would save layer 0 once per slot
+    {
+        llama_hparams h;
+        h.n_layer_all = 10;
+        h.n_layer_nextn = 2;
+        h.default_loop_geometry();
+        if (h.n_layer_stored() != 10 || h.n_layer_offload() != 10) {
+            throw std::runtime_error("expected the nextn file to describe and run every layer");
+        }
+        for (uint32_t slot = 0; slot < h.n_layer_all; ++slot) {
+            if (h.layer_phys(slot) != (int) slot) {
+                throw std::runtime_error("expected every slot of a nextn file to run itself");
+            }
+        }
+
+        // and the default must leave a visit map the arch declared alone
+        llama_hparams g = make_hparams(24);
+        g.expand_loop_slots(6, 18, 3);
+        const auto declared_map = g.loop.slot_phys;
+        g.default_loop_geometry();
+        if (g.loop.slot_phys != declared_map) {
+            throw std::runtime_error("the default never rewrites a declared visit map");
+        }
+
+        printf("%-40s | ok\n", "nextn file, default visit map");
+    }
+
     // the metadata comes from the file, so nothing below may reach the arrays
     expect_error("loop over a pass count of 0",      [] { make_hparams(4).expand_loop_slots(0, 4, 0); });
     expect_error("empty loop core",                  [] { make_hparams(4).expand_loop_slots(2, 2, 2); });
