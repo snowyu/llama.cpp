@@ -1684,13 +1684,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = build_mul_act(cur, gate_sigmoid);
-    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
-    cb(cur, "attn_gated", il);
+    ggml_tensor * attn_gated = build_mul_act(cur, gate_sigmoid);
+    attn_gated = ggml_reshape_2d(ctx0, attn_gated, n_embd_head * n_head, n_tokens);
+    cb(attn_gated, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur);
+    cur = build_lora_mm(model.layers[il].wo, attn_gated);
     if (model.layers[il].lora_wo.a) {
-        cur = ggml_add(ctx0, cur, build_loop_lora(model.layers[il].lora_wo, cur, il));
+        cur = ggml_add(ctx0, cur, build_loop_lora(model.layers[il].lora_wo, attn_gated, il));
     }
     cb(cur, "attn_output", il);
 
