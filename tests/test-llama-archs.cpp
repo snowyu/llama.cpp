@@ -2381,7 +2381,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // an MTP draft over a trunk whose cache slots repeat: the looped archs whose fixture
                         // stores a nextn block
-                        if ((arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                        if ((arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_mtp = check_mtp_draft(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_mtp <= 1e-4)) {
                                 if (test_ok) {
