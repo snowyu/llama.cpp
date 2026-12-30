@@ -635,6 +635,10 @@ struct llama_hparams {
     // the stored layer that a cache slot repeats, the slot itself when the model does not loop
     int layer_phys(int il) const;
 
+    // make the cache slots after the stored layers repeat [core_start, core_end): the visit map alone,
+    // for an architecture that runs its extra pass in its own graph and keeps no loop geometry
+    void alias_loop_slots(uint32_t core_start, uint32_t core_end);
+
     // one past the highest layer that holds weights, cache slots excluded
     uint32_t n_layer_offload() const;
 

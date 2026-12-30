@@ -88,7 +88,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & layer = model.layers[ip];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, layer.loop_msg_query));
+            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, layer.loop_msg_query, il));
         }
     }
 

@@ -387,6 +387,21 @@ int llama_hparams::layer_phys(int il) const {
     GGML_ABORT("%s: il (%d) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all);
 }
 
+void llama_hparams::alias_loop_slots(uint32_t core_start, uint32_t core_end) {
+    // fills the visit map for an arch whose file stores one set of layers and whose graph walks extra slots
+    // that repeat the core. expand_loop_slots is the owner for a model with loop geometry; an aliasing arch
+    // has none, and default_loop_geometry leaves the map to it once n_phys says the model added slots itself
+    GGML_ASSERT(!loop.declared);
+    GGML_ASSERT(core_start < core_end && core_end <= n_layer());
+
+    for (uint32_t slot = 0; slot < n_layer_all; ++slot) {
+        loop.slot_phys[slot] = slot;
+    }
+    for (uint32_t slot = n_layer(); slot < n_layer_all; ++slot) {
+        loop.slot_phys[slot] = core_start + (slot - n_layer()) % (core_end - core_start);
+    }
+}
+
 uint32_t llama_hparams::n_layer_offload() const {
     // the layers holding weights: the ones the visit map runs, counted once. a cache slot repeats one of them,
     // a model without a loop has one per slot, and the nextn layers of a model run themselves
@@ -750,8 +765,12 @@ void llama_hparams::default_loop_geometry() {
         loop.passes     = 1;
         loop.n_stored   = n_layer_all;
 
-        for (uint32_t il = 0; il < n_layer_all; ++il) {
-            loop.slot_phys[il] = il;
+        // an arch that appended repeating slots filled the map in load_arch_hparams; fill the identity only
+        // where it did not, so a slot alias never runs into the default below and overwrites it
+        if (n_layer_all == n_layer()) {
+            for (uint32_t il = 0; il < n_layer_all; ++il) {
+                loop.slot_phys[il] = il;
+            }
         }
     }
 }
